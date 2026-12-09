@@ -37,6 +37,8 @@ void SettingsStore::load(SystemSettings& out) {
   out.font_size_preset  = prefs.getUChar("font_sz", out.font_size_preset);
   const uint8_t wp      = prefs.getUChar("wallpaper", static_cast<uint8_t>(out.sleep_wallpaper));
   out.sleep_wallpaper   = (wp <= 2) ? static_cast<SleepWallpaperStyle>(wp) : SleepWallpaperStyle::Minimal;
+  prefs.getString("wifi_ssid", out.wifi_ssid, sizeof(out.wifi_ssid));
+  prefs.getString("wifi_pass", out.wifi_pass, sizeof(out.wifi_pass));
   prefs.end();
 
   if (out.font_size_preset < 1 || out.font_size_preset > 3) {
@@ -52,6 +54,8 @@ void SettingsStore::save(const SystemSettings& s) {
   prefs.putUShort("timeout_s", s.sleep_timeout_sec);
   prefs.putUChar("font_sz", s.font_size_preset);
   prefs.putUChar("wallpaper", static_cast<uint8_t>(s.sleep_wallpaper));
+  prefs.putString("wifi_ssid", s.wifi_ssid);
+  prefs.putString("wifi_pass", s.wifi_pass);
   prefs.end();
 }
 

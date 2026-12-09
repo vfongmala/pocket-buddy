@@ -102,7 +102,7 @@ void AppRegistry::scan(BoardHal& board) {
     }
 
     // Resolve binary path for the current chip architecture.
-    const char* relBin = doc["binaries"][board.chipArch()] | nullptr;
+    const char* relBin = doc["binaries"][board.chipArch()].as<const char*>();
     if (relBin == nullptr || relBin[0] == '\0') {
       app.compatible = false;
       std::snprintf(app.incompat_msg, sizeof(app.incompat_msg), "No %s binary", board.chipArch());

@@ -55,9 +55,9 @@ Aligned with the full ecosystem spec in [pocket-buddy-spec.md](../../../docs/poc
 - [x] App lifecycle: `on_sleep()` hook, sleep wallpaper, auto-resume `last_app_id` after deep sleep, and RTC crash-loop guard back to Launcher
 
 ### Phase 1C: First External `.elf` Apps (Proof of SDK)
-- [ ] Create `pocket-buddy-apps` repo & link as submodule under `apps/pocket-buddy-apps`
-- [ ] Build & run `com.pocketbuddy.hello` (minimal `.elf` app verifying draw, input, exit)
-- [ ] Build & run `com.pocketbuddy.room` (SHT40 temp/humidity over `HostApi`, verifying capability checks & sleep resume)
+- [x] Create `pocket-buddy-apps` repo & link as submodule under `apps/pocket-buddy-apps`
+- [x] Build & run `com.pocketbuddy.hello` (minimal `.elf` app verifying draw, input, exit)
+- [x] Build & run `com.pocketbuddy.room` (SHT40 temp/humidity over `HostApi`, verifying capability checks & sleep resume)
 
 ### Phase 2: E-Reader App v1 (Boss Fight)
 - [ ] Upgrade Base OS text engine behind `HostApi`: `.ttf` rasteriser + PSRAM glyph cache (`/fonts/*.ttf`, arbitrary font sizes)
@@ -66,8 +66,9 @@ Aligned with the full ecosystem spec in [pocket-buddy-spec.md](../../../docs/poc
 - [ ] Milestone: two weeks of daily reading on `pocket-buddy`
 
 ### Phase 3: Connectivity, Local HTTP/Web UI & Dual-Slot OTA
-- [ ] Wi-Fi STA + SoftAP (`PocketBuddy-XXXX`) fallback + mDNS (`pocket-buddy.local`) + QR code Connect Mode screen
-- [ ] Local REST API + minimal built-in Browser Web UI (`/api/info`, `/api/apps`, `/api/settings`, `/api/files`, `/api/ota`)
+- [x] Wi-Fi STA + SoftAP (`PocketBuddy-XXXX`) fallback + mDNS (`pocket-buddy.local`) Connect Mode screen
+- [x] Local REST API + built-in Browser Web UI (`/api/info`, `/api/apps`, `/api/upload`, `/api/wifi`)
+- [ ] QR code on Connect Mode screen + `/api/settings` & `/api/ota` endpoints
 - [ ] `.pba` ZIP bundle installer/uninstaller (validates `min_host_api`, `requires`, chip arch)
 - [ ] Dual-slot OTA with automatic rollback (`esp_ota_mark_app_valid_cancel_rollback()`), supporting both GitHub Releases pull and local HTTP push
 - [ ] Create `pocket-buddy-registry` repo (GitHub Pages `firmware.json`, `apps.json`, and Web Serial initial flasher)
