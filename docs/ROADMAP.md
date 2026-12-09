@@ -1,79 +1,85 @@
 # pocket-buddy Roadmap
 
+Aligned with the full ecosystem spec in [pocket-buddy-spec.md](../../../docs/pocket-buddy-spec.md).
+
 ## Vision
 
-1. **Base firmware (Pocket OS)**: owns the hardware (display, input, storage, battery/sleep, launcher) and exposes a small, stable C API (`HostApi`).
-2. **Installable apps**: users drop compiled apps onto the microSD (e.g. `/apps/*.elf`) and launch them from the base firmware without reflashing.
-3. **First built-in app (Boss fight)**: a daily-driver EPUB reader.
-
-## Architecture: Base Firmware + Installable Apps
-
-Think of it like Android's OS + APK boundary, scaled down to an ESP32-S3:
+1. **Standalone Base OS (`pocket-buddy`)**: Owns hardware (`BoardHal`), power management, settings, Wi-Fi, dual-slot OTA, and an ELF loader exposing a layered, versioned C `HostApi`. Boots cleanly with zero apps and even with no microSD inserted.
+2. **External Installable Apps (`pocket-buddy-apps`)**: Multi-arch native `.elf` bundles (`/apps/<app-id>/`) built against `HostApi`. The **E-Reader** and every other feature (Room Monitor, Smart Home, World Clock, Timer) run as external installable apps from day one.
+3. **Ecosystem**: Static public registry (`pocket-buddy-registry`) for OTA & community apps, Native Android companion (`pocket-buddy-android`), and user-hosted **OPDS + KOSync** for books & two-way reading progress.
 
 ```text
 +---------------------------------------------------------------+
-|  Installable Apps on microSD (/apps/*.elf)                    |
-|  - Only talk to HostApi (draw, input, storage, sleep, exit)   |
+|  External Apps on microSD (/apps/<app-id>/bin/esp32s3.elf)    |
+|  - E-Reader, Room Monitor, Smart Home, World Clock, Timer     |
+|  - Talk ONLY to layered versioned C HostApi                   |
 +---------------------------------------------------------------+
                               |  Stable C struct of function pointers
-                              v  (similar to CrossNext's sticky_app_api.h)
+                              v  (Core v1 + versioned ui/zip/net tables)
 +---------------------------------------------------------------+
-|  Base Firmware (Flash)                                        |
-|  - Launcher & App Loader (ELF loader into PSRAM/IRAM)         |
-|  - Built-in EPUB Reader                                       |
-|  - Hardware Abstraction: Display | Input | SD | Power | I2C   |
+|  Base Firmware (Internal Flash: ota_0 / ota_1 / nvs / littlefs)|
+|  - Launcher, Settings, Connect Mode (HTTP/Web UI), Dual OTA   |
+|  - Dynamic ELF Loader (espressif/elf_loader, IRAM .text)      |
+|  - BoardHal: Display | Input | SD | Power/Sleep | I2C | Wi-Fi |
 +---------------------------------------------------------------+
                               |
                               v
 +---------------------------------------------------------------+
-|  reTerminal Sticky Hardware (ESP32-S3R8 + SSD1677 + Periph.)  |
+|  Hardware (reTerminal Sticky first; extensible to Xteink etc.)|
 +---------------------------------------------------------------+
 ```
 
-### Why design the HostApi early, but build the ELF loader later?
-
-- Building a dynamic ELF loader on ESP32-S3 is a real systems project (relocations, instruction cache flush, IRAM vs PSRAM execution).
-- If we separate **Hardware Services** from **App Screens** right from Phase 1 (behind a clean `HostApi` interface), every built-in screen we write (Reader, Battery Monitor, Settings) is already shaped like an app.
-- Once the base firmware and reader work reliably (Phase 5), adding the ELF loader (Phase 6) plugs straight into that same `HostApi` without rewriting the OS.
+> **ESP32-S3 memory note:** PSRAM (8MB) is data-only; `.elf` executable code (`.text`) runs from internal IRAM (~100-150 KB free). Heavy shared subsystems (font rendering, UI widgets, ZIP/inflate, HTTP/HTTPS) therefore live in Base OS behind `HostApi`, keeping `.elf` apps small and fast.
 
 ## Phased Build Plan
 
-### Phase 0: Bring-up (Current)
-- [x] `platformio.ini` + `pins.h` + `holdPowerRails()`
-- [ ] Build, flash, and verify USB serial heartbeat + PSRAM/flash report
+### Phase 0: Toolchain & Bring-up Skeleton
+- [x] `platformio.ini` (`pioarduino` + Arduino framework) + `pins.h` + `holdPowerRails()`
+- [ ] Build, flash, and verify USB serial heartbeat + PSRAM/flash report on Sticky
 
-### Phase 1: Display (SPI + SSD1677)
-- [ ] Deselect SD CS / power EPD rail safely
-- [ ] Full refresh with `GxEPD2`
-- [ ] Safe partial refresh (built-in waveforms only, forced full clear every ~10 partials)
-- [ ] Wrap drawing primitives behind a clean `DisplayService`
+### Phase 1A: Hardware Bring-up (`BoardHal` for reTerminal Sticky)
+- [ ] Define internal `BoardHal` interface + `boards/reterminal_sticky/` implementation
+- [ ] Display (`GxEPD2` SSD1677): safe SPI bus init (SD CS deselected), full refresh, safe partial refresh (built-in waveforms only, forced full clear every ~10 partials)
+- [ ] Input: debounced 3 physical buttons (`BTN_OK_PWR`, `BTN_UP`, `BTN_DOWN`) mapped to logical events (`UP`, `DOWN`, `CONFIRM`, `BACK`, `LONG_PRESS`)
+- [ ] Battery: read `BQ27220` fuel gauge over `Wire1` (SDA=1, SCL=0) for % and voltage
+- [ ] Storage: mount FAT32/MBR microSD sharing SPI bus with EPD (clean CS arbitration)
+- [ ] Power: light sleep between interactions, deep sleep on timeout/power button, software power-off via `PWR_HOLD`/`PWR_LOCK`
 
-### Phase 2: Input & Battery (GPIO + I2C)
-- [ ] Read 3 physical buttons (`BTN_OK_PWR`, `BTN_UP`, `BTN_DOWN`) with debouncing
-- [ ] Read `BQ27220` fuel gauge over `Wire1` (SDA=1, SCL=0) for battery % and voltage
+### Phase 1B: Base OS + Dynamic ELF Loader
+- [ ] Internal flash partition table (`nvs`, `otadata`, `ota_0`, `ota_1`, `littlefs`)
+- [ ] Base OS Settings in NVS (screen timeout, font size, sleep wallpaper choice) + built-in bitmap fallback font in flash (boots cleanly with no SD card)
+- [ ] Minimal Launcher scanning `/apps/<app-id>/manifest.json` on microSD (with clean empty state when 0 apps installed)
+- [ ] Define `HostApi` Core v1 C header (`include/host_api.h`: metadata/capabilities, display & text, logical input, scoped SD/config I/O, PSRAM allocator, battery/sleep hook, SHT40 sensor)
+- [ ] Vendor/adapt `espressif/elf_loader` into `lib/elf_loader/` and load `.elf` into IRAM/DRAM/PSRAM
+- [ ] App lifecycle: `on_sleep()` hook, sleep wallpaper, auto-resume `last_app_id` after deep sleep, and RTC crash-loop guard back to Launcher
 
-### Phase 3: Storage (SPI microSD)
-- [ ] Mount FAT32/MBR microSD sharing SPI bus with EPD (clean CS arbitration)
-- [ ] List files, read a `.txt` book, paginate, and turn pages with buttons
+### Phase 1C: First External `.elf` Apps (Proof of SDK)
+- [ ] Create `pocket-buddy-apps` repo & link as submodule under `apps/pocket-buddy-apps`
+- [ ] Build & run `com.pocketbuddy.hello` (minimal `.elf` app verifying draw, input, exit)
+- [ ] Build & run `com.pocketbuddy.room` (SHT40 temp/humidity over `HostApi`, verifying capability checks & sleep resume)
 
-### Phase 4: Power Management (Deep Sleep)
-- [ ] Deep sleep between page turns, wake on button press
-- [ ] Persist reading state across power cycles
-- [ ] Software power-off by releasing `PWR_HOLD` / `PWR_LOCK`
+### Phase 2: E-Reader App v1 (Boss Fight)
+- [ ] Upgrade Base OS text engine behind `HostApi`: `.ttf` rasteriser + PSRAM glyph cache (`/fonts/*.ttf`, arbitrary font sizes)
+- [ ] Add versioned `HostApi` extension sub-tables: `host->zip` (streaming inflate) and `host->ui` (header, list, dialog, progress bar, status bar)
+- [ ] Build `com.pocketbuddy.reader` as an external `.elf` app in `pocket-buddy-apps`: parse `.epub` (zip + XHTML) and `.txt` from `/books/` in PSRAM, word wrap, pagination, persistent position across sleep/power cycles
+- [ ] Milestone: two weeks of daily reading on `pocket-buddy`
 
-### Phase 5: Boss Fight (EPUB Reader)
-- [ ] Parse real EPUB (zip + XHTML) using 8MB PSRAM
-- [ ] Word wrap, pagination, readable 800x480 typography
-- [ ] Two weeks of daily reading on `pocket-buddy`
+### Phase 3: Connectivity, Local HTTP/Web UI & Dual-Slot OTA
+- [ ] Wi-Fi STA + SoftAP (`PocketBuddy-XXXX`) fallback + mDNS (`pocket-buddy.local`) + QR code Connect Mode screen
+- [ ] Local REST API + minimal built-in Browser Web UI (`/api/info`, `/api/apps`, `/api/settings`, `/api/files`, `/api/ota`)
+- [ ] `.pba` ZIP bundle installer/uninstaller (validates `min_host_api`, `requires`, chip arch)
+- [ ] Dual-slot OTA with automatic rollback (`esp_ota_mark_app_valid_cancel_rollback()`), supporting both GitHub Releases pull and local HTTP push
+- [ ] Create `pocket-buddy-registry` repo (GitHub Pages `firmware.json`, `apps.json`, and Web Serial initial flasher)
 
-### Phase 6: Base OS + Installable Apps
-- [ ] Finalise versioned C `HostApi` struct (inspired by `CrossNext-for-Sticky`'s `sticky_app_api.h`)
-- [ ] Simple launcher scanning `/apps/` on microSD
-- [ ] Dynamic ELF loader (referencing `CrossNext-for-Sticky/lib/elf_loader`) + sample "Hello App" `.elf`
+### Phase 4: OPDS + KOSync & Android Companion App
+- [ ] Add `host->net` (on-demand Wi-Fi + HTTP/HTTPS streaming client) to `HostApi`
+- [ ] Deploy personal OPDS + KOSync server (e.g. BookLore or Calibre-Web + `crosspoint-sync`)
+- [ ] Add OPDS book downloads and two-way KOSync (`pb:v1:spine=N:p=P:char=C` + `percentage` fallback) to `com.pocketbuddy.reader`
+- [ ] Create `pocket-buddy-android` repo (Native Kotlin + Jetpack Compose): Sticky Device/App Manager + Readium Kotlin EPUB reader with two-way KOSync
+- [ ] Milestone: finish a chapter on Android, continue mid-sentence on Sticky
 
-### Phase 7: Bonus Peripherals (only after Phase 5)
-- [ ] SHT40 temp/humidity sensor (I2C `Wire1`)
-- [ ] GT911 touchscreen tap/swipe zones (I2C `Wire`)
-- [ ] LSM6DS3TR-C 6-axis IMU tilt-to-turn (I2C `Wire1` + interrupts)
-- [ ] Buzzer feedback (LEDC PWM, GPIO 48)
-- [ ] Wi-Fi / KOSync progress sync
+### Phase 5: Community Ecosystem & Hardware Expansion
+- [ ] Publish community app template repo + GitHub Actions multi-arch `.pba` build workflow + `HostApi` docs
+- [ ] Build extra first-party apps: Smart Home Controller (Home Assistant + `settings_schema`), World Clock, Timer / Pomodoro
+- [ ] Add GT911 touch, LSM6DS3TR-C IMU, and PWM buzzer to `BoardHal` + `HostApi`
+- [ ] Port `BoardHal` to a second ESP32 e-ink device (e.g. Xteink, referencing `FreeInk SDK`)
