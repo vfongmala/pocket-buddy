@@ -6,6 +6,7 @@
 #include "host_api.h"
 #include "os/AppRegistry.h"
 #include "os/AppRuntime.h"
+#include "os/ConnectMode.h"
 #include "os/SleepScreen.h"
 #include "os/SystemSettings.h"
 
@@ -147,8 +148,8 @@ void drawRow(BoardHal& board, int16_t y, const char* left, const char* right, bo
 // --- Launcher Screen ---
 
 size_t launcherItemCount() {
-  // All discovered SD apps + 2 built-in Base OS items ("Settings", "Device Info").
-  return g_registry.count() + 2;
+  // All discovered SD apps + 3 built-in Base OS items ("Connect (Wi-Fi)", "Settings", "Device Info").
+  return g_registry.count() + 3;
 }
 
 void drawLauncher(BoardHal& board) {
@@ -204,9 +205,12 @@ void drawLauncher(BoardHal& board) {
   gfx.print("SYSTEM");
   y += lineStep;
 
-  const size_t settingsIdx = g_registry.count();
-  const size_t infoIdx     = g_registry.count() + 1;
+  const size_t connectIdx  = g_registry.count();
+  const size_t settingsIdx = g_registry.count() + 1;
+  const size_t infoIdx     = g_registry.count() + 2;
 
+  drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == connectIdx);
+  y += rowStep;
   drawRow(board, y, "Settings", ">", g_selected_idx == settingsIdx);
   y += rowStep;
   drawRow(board, y, "Device Info", ">", g_selected_idx == infoIdx);
@@ -387,6 +391,12 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
       if (g_selected_idx < g_registry.count()) {
         launchAppAndReturn(board, g_registry.at(g_selected_idx), PB_WAKE_LAUNCH);
       } else if (g_selected_idx == g_registry.count()) {
+        ConnectMode::run(board, g_settings, g_registry);
+        g_screen = OsScreen::Launcher;
+        g_selected_idx = 0;
+        g_last_act_ms = millis();
+        renderCurrentScreen(board, true);
+      } else if (g_selected_idx == g_registry.count() + 1) {
         g_screen = OsScreen::Settings;
         g_selected_idx = 0;
         renderCurrentScreen(board, true);
@@ -407,7 +417,7 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
       renderCurrentScreen(board);
     } else if (ev == LogicalEvent::Back) {
       g_screen = OsScreen::Launcher;
-      g_selected_idx = g_registry.count();
+      g_selected_idx = g_registry.count() + 1;
       renderCurrentScreen(board, true);
     } else if (ev == LogicalEvent::Confirm) {
       bool forceFull = false;
@@ -434,7 +444,7 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           break;
         case 4:
           g_screen = OsScreen::Launcher;
-          g_selected_idx = g_registry.count();
+          g_selected_idx = g_registry.count() + 1;
           forceFull = true;
           break;
       }
@@ -446,7 +456,7 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
   if (g_screen == OsScreen::DeviceInfo) {
     if (ev == LogicalEvent::Confirm || ev == LogicalEvent::Back) {
       g_screen = OsScreen::Launcher;
-      g_selected_idx = g_registry.count() + 1;
+      g_selected_idx = g_registry.count() + 2;
       renderCurrentScreen(board, true);
     }
   }

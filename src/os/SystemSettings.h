@@ -14,6 +14,8 @@ struct SystemSettings {
   uint16_t            sleep_timeout_sec = 300;  // 0 = Never; presets: 60, 180, 300, 600, 0
   uint8_t             font_size_preset  = 2;    // 1 = Small, 2 = Medium, 3 = Large
   SleepWallpaperStyle sleep_wallpaper   = SleepWallpaperStyle::Minimal;
+  char                wifi_ssid[33]     = {};
+  char                wifi_pass[65]     = {};
 };
 
 class SettingsStore {

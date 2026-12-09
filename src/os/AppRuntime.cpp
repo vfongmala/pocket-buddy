@@ -438,7 +438,8 @@ AppRunResult AppRuntime::runApp(const AppEntry& app, PbWakeReason wakeReason) {
     return res;
   }
 
-  SdElfSourceCtx srcCtx{g_board, std::move(elfFile), static_cast<size_t>(elfFile.size())};
+  const size_t elfSize = static_cast<size_t>(elfFile.size());
+  SdElfSourceCtx srcCtx{g_board, std::move(elfFile), elfSize};
   elf_source_t src{};
   src.size  = sdElfSize;
   src.read  = sdElfRead;
