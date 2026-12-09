@@ -1,7 +1,6 @@
 #pragma once
 
-#include <GxEPD2_BW.h>
-#include <gdem/GxEPD2_397_GDEM0397T81.h>
+#include "StickySsd1677.h"
 #include "board_hal.h"
 
 namespace pocketbuddy {
@@ -23,9 +22,11 @@ class StickyBoard final : public BoardHal {
   uint8_t       partialRefreshCount() const override { return partial_count_; }
   uint8_t       maxPartialBeforeFull() const override { return kMaxPartialBeforeFull; }
 
-  LogicalEvent pollEvent() override;
-  BatteryInfo  readBattery() override;
+  LogicalEvent     pollEvent() override;
+  BatteryInfo      readBattery() override;
+  TempHumidityInfo readTempHumidity() override;
 
+  void   prepareSdSpi() override;
   bool   mountSd() override;
   void   unmountSd() override;
   bool   isSdMounted() const override { return sd_mounted_; }
@@ -57,7 +58,7 @@ class StickyBoard final : public BoardHal {
   bool readBq27220Reg16(uint8_t reg, uint16_t& out);
   bool anyButtonPressed() const;
 
-  GxEPD2_BW<GxEPD2_397_GDEM0397T81, GxEPD2_397_GDEM0397T81::HEIGHT> display_;
+  StickySsd1677 display_;
 
   ButtonTracker btn_ok_;
   ButtonTracker btn_up_;

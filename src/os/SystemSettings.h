@@ -1,0 +1,45 @@
+#pragma once
+
+#include <cstdint>
+
+namespace pocketbuddy {
+
+enum class SleepWallpaperStyle : uint8_t {
+  Minimal = 0,
+  Geometric = 1,
+  Blank = 2,
+};
+
+struct SystemSettings {
+  uint16_t            sleep_timeout_sec = 300;  // 0 = Never; presets: 60, 180, 300, 600, 0
+  uint8_t             font_size_preset  = 2;    // 1 = Small, 2 = Medium, 3 = Large
+  SleepWallpaperStyle sleep_wallpaper   = SleepWallpaperStyle::Minimal;
+};
+
+class SettingsStore {
+ public:
+  static void load(SystemSettings& out);
+  static void save(const SystemSettings& s);
+
+  static const char* fontSizeLabel(uint8_t preset);
+  static const char* wallpaperLabel(SleepWallpaperStyle style);
+  static uint16_t    nextTimeoutPreset(uint16_t current);
+  static uint8_t     nextFontSizePreset(uint8_t current);
+  static SleepWallpaperStyle nextWallpaperStyle(SleepWallpaperStyle current);
+};
+
+// RTC-backed auto-resume and crash-loop guard (survives deep sleep, cleared on cold power loss).
+class BootGuard {
+ public:
+  static constexpr uint8_t kMaxCrashesBeforeFallback = 2;
+
+  // Call once on boot. Returns true if a previous app crashed repeatedly and was cleared.
+  static bool checkCrashLoop();
+
+  static const char* lastAppId();
+  static void        markAppLaunching(const char* appId);
+  static void        markAppHealthy();
+  static void        clearLastApp();
+};
+
+}  // namespace pocketbuddy

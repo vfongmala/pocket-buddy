@@ -47,11 +47,12 @@ Aligned with the full ecosystem spec in [pocket-buddy-spec.md](../../../docs/poc
 
 ### Phase 1B: Base OS + Dynamic ELF Loader
 - [x] Internal flash partition table (`nvs`, `otadata`, `ota_0`, `ota_1`, `spiffs`/LittleFS)
-- [ ] Base OS Settings in NVS (screen timeout, font size, sleep wallpaper choice) + built-in bitmap fallback font in flash (boots cleanly with no SD card)
-- [ ] Minimal Launcher scanning `/apps/<app-id>/manifest.json` on microSD (with clean empty state when 0 apps installed)
-- [ ] Define `HostApi` Core v1 C header (`include/host_api.h`: metadata/capabilities, display & text, logical input, scoped SD/config I/O, PSRAM allocator, battery/sleep hook, SHT40 sensor)
-- [ ] Vendor/adapt `espressif/elf_loader` into `lib/elf_loader/` and load `.elf` into IRAM/DRAM/PSRAM
-- [ ] App lifecycle: `on_sleep()` hook, sleep wallpaper, auto-resume `last_app_id` after deep sleep, and RTC crash-loop guard back to Launcher
+- [x] Direct `StickySsd1677` driver (Seeed Sticky `0xFF` fast DU / `0xF7` full sequences + `0x24`/`0x26` RAM sync, removing `GxEPD2`)
+- [x] Base OS Settings in NVS (screen timeout, font size, sleep wallpaper choice) + built-in bitmap fallback font in flash (boots cleanly with no SD card)
+- [x] Minimal Launcher scanning `/apps/<app-id>/manifest.json` on microSD (with clean empty state when 0 apps installed)
+- [x] Define `HostApi` Core v1 C header (`include/host_api.h`: metadata/capabilities, display & text, logical input, scoped SD/config I/O, PSRAM allocator, battery/sleep hook, SHT40 sensor)
+- [x] Vendor/adapt `espressif/elf_loader` into `lib/elf_loader/` and load `.elf` into PSRAM (streaming from SD)
+- [x] App lifecycle: `on_sleep()` hook, sleep wallpaper, auto-resume `last_app_id` after deep sleep, and RTC crash-loop guard back to Launcher
 
 ### Phase 1C: First External `.elf` Apps (Proof of SDK)
 - [ ] Create `pocket-buddy-apps` repo & link as submodule under `apps/pocket-buddy-apps`
