@@ -74,9 +74,9 @@ Aligned with the full ecosystem spec in [pocket-buddy-spec.md](../../../docs/poc
 - [x] Create `pocket-buddy-hub` public repo (GitHub Pages `firmware.json`, `apps.json`, and ESP Web Tools Web Serial initial flasher)
 
 ### Phase 4: OPDS + KOSync & Android Companion App
-- [ ] Add `host->net` (on-demand Wi-Fi + HTTP/HTTPS streaming client) to `HostApi`
-- [ ] Deploy personal OPDS + KOSync server (e.g. BookLore or Calibre-Web + `crosspoint-sync`)
-- [ ] Add OPDS book downloads and two-way KOSync (`pb:v1:spine=N:p=P:char=C` + `percentage` fallback) to `com.pocketbuddy.reader`
+- [x] Add `host->net` (on-demand Wi-Fi + HTTP/HTTPS streaming client + KOReader partial-MD5) to `HostApi` v3
+- [x] Deploy personal OPDS + KOSync server (BookOrbit Docker Compose stack under `server/`)
+- [x] Add OPDS book downloads and two-way KOSync (`pb:v1:spine=N:blk=B:off=C` + `percentage` fallback) to `com.pocketbuddy.reader`
 - [ ] Create `pocket-buddy-android` repo (Native Kotlin + Jetpack Compose): Sticky Device/App Manager + Readium Kotlin EPUB reader with two-way KOSync
 - [ ] Milestone: finish a chapter on Android, continue mid-sentence on Sticky
 

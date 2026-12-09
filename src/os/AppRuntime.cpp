@@ -1,7 +1,11 @@
 #include "AppRuntime.h"
 
 #include <Arduino.h>
+#include <HTTPClient.h>
+#include <MD5Builder.h>
 #include <SD.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <cstdio>
 #include <cstring>
 #include <esp_heap_caps.h>
@@ -34,6 +38,7 @@ TtfFontEngine*        g_font_engine = nullptr;
 PbHostApi             g_host_api    = {};
 PbUiApi               g_ui_api      = {};
 PbZipApi              g_zip_api     = {};
+PbNetApi              g_net_api     = {};
 PbSleepCallback       g_sleep_cb    = nullptr;
 void*                 g_sleep_ctx   = nullptr;
 uint32_t              g_app_idle_ms = 0;
@@ -545,6 +550,302 @@ void api_ui_draw_progress_bar(int16_t x, int16_t y, int16_t w, int16_t h, uint8_
   }
 }
 
+// --- HostApi v3: PbNetApi (on-demand Wi-Fi, HTTP/HTTPS & KOReader MD5) ---
+
+bool api_net_connect_wifi(uint32_t timeout_ms) {
+  if (g_settings == nullptr || g_settings->wifi_ssid[0] == '\0') {
+    Serial.println("[net] No saved Home Wi-Fi credentials");
+    return false;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    return true;
+  }
+  const uint32_t limit = (timeout_ms > 0) ? timeout_ms : 12000u;
+  Serial.printf("[net] Connecting to Wi-Fi '%s'...\n", g_settings->wifi_ssid);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(g_settings->wifi_ssid, g_settings->wifi_pass);
+  const uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < limit) {
+    delay(100);
+  }
+  const bool ok = (WiFi.status() == WL_CONNECTED);
+  if (ok) {
+    Serial.printf("[net] Connected: %s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("[net] Wi-Fi connect timed out");
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+  return ok;
+}
+
+void api_net_disconnect_wifi(void) {
+  if (WiFi.getMode() != WIFI_OFF) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    Serial.println("[net] Wi-Fi OFF");
+  }
+}
+
+bool api_net_is_connected(void) {
+  return WiFi.status() == WL_CONNECTED;
+}
+
+static bool beginHttp(HTTPClient& http, WiFiClient& plain, WiFiClientSecure& secure,
+                      const PbHttpRequest* req) {
+  if (req == nullptr || req->url == nullptr || req->url[0] == '\0') return false;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(req->timeout_ms > 0 ? static_cast<uint16_t>(req->timeout_ms) : 15000u);
+
+  const bool isHttps = (std::strncmp(req->url, "https://", 8) == 0);
+  bool ok = false;
+  if (isHttps) {
+    secure.setInsecure();
+    ok = http.begin(secure, req->url);
+  } else {
+    ok = http.begin(plain, req->url);
+  }
+  if (!ok) return false;
+
+  if (req->basic_user != nullptr && req->basic_user[0] != '\0') {
+    http.setAuthorization(req->basic_user, req->basic_pass ? req->basic_pass : "");
+  }
+  if (req->content_type != nullptr && req->content_type[0] != '\0') {
+    http.addHeader("Content-Type", req->content_type);
+  }
+  if (req->headers != nullptr) {
+    for (size_t i = 0; i < req->header_count; ++i) {
+      if (req->headers[i].key != nullptr && req->headers[i].value != nullptr) {
+        http.addHeader(req->headers[i].key, req->headers[i].value);
+      }
+    }
+  }
+  return true;
+}
+
+int api_net_http_request(const PbHttpRequest* req, uint8_t** out_body, size_t* out_len) {
+  if (out_body != nullptr) *out_body = nullptr;
+  if (out_len != nullptr)  *out_len  = 0;
+  if (req == nullptr || WiFi.status() != WL_CONNECTED) return -1;
+
+  WiFiClient       plain;
+  WiFiClientSecure secure;
+  HTTPClient       http;
+  if (!beginHttp(http, plain, secure, req)) return -2;
+
+  const char* method = (req->method != nullptr && req->method[0] != '\0') ? req->method : "GET";
+  int code = -3;
+  if (std::strcmp(method, "GET") == 0) {
+    code = http.GET();
+  } else if (std::strcmp(method, "POST") == 0) {
+    code = http.POST(const_cast<uint8_t*>(req->body), req->body ? req->body_len : 0);
+  } else if (std::strcmp(method, "PUT") == 0) {
+    code = http.PUT(const_cast<uint8_t*>(req->body), req->body ? req->body_len : 0);
+  } else {
+    code = http.sendRequest(method, const_cast<uint8_t*>(req->body), req->body ? req->body_len : 0);
+  }
+
+  if (code > 0 && out_body != nullptr) {
+    constexpr size_t kMaxRespBytes = 512u * 1024u;
+    const int contentLen = http.getSize();
+    size_t cap = (contentLen > 0 && static_cast<size_t>(contentLen) < kMaxRespBytes)
+        ? (static_cast<size_t>(contentLen) + 1u)
+        : 16384u;
+    uint8_t* buf = static_cast<uint8_t*>(api_psram_alloc(cap));
+    if (buf != nullptr) {
+      size_t gotTotal = 0;
+      WiFiClient* stream = http.getStreamPtr();
+      int remaining = contentLen;
+      uint32_t lastMs = millis();
+      while ((http.connected() || (stream && stream->available() > 0)) &&
+             (remaining > 0 || remaining == -1)) {
+        const size_t avail = stream ? static_cast<size_t>(stream->available()) : 0;
+        if (avail > 0) {
+          if (gotTotal + avail + 1u > cap) {
+            size_t newCap = cap * 2u;
+            while (newCap < gotTotal + avail + 1u) newCap *= 2u;
+            if (newCap > kMaxRespBytes) newCap = kMaxRespBytes;
+            if (newCap <= gotTotal + 1u) break;
+            uint8_t* nb = static_cast<uint8_t*>(api_psram_alloc(newCap));
+            if (nb == nullptr) break;
+            std::memcpy(nb, buf, gotTotal);
+            api_psram_free(buf);
+            buf = nb;
+            cap = newCap;
+          }
+          size_t toRead = avail;
+          if (gotTotal + toRead + 1u > cap) toRead = cap - gotTotal - 1u;
+          const int n = stream->readBytes(buf + gotTotal, toRead);
+          if (n > 0) {
+            gotTotal += static_cast<size_t>(n);
+            lastMs = millis();
+            if (remaining > 0) remaining -= n;
+          }
+        } else {
+          if (!http.connected() || (millis() - lastMs) > 5000u) break;
+          delay(5);
+        }
+      }
+      buf[gotTotal] = '\0';
+      *out_body = buf;
+      if (out_len != nullptr) *out_len = gotTotal;
+    }
+  }
+
+  http.end();
+  return code;
+}
+
+int api_net_http_download_to_file(const PbHttpRequest* req, const char* sd_path,
+                                  PbDownloadProgressCb cb, void* user_ctx) {
+  if (g_board == nullptr || !g_board->isSdMounted() || req == nullptr || sd_path == nullptr) {
+    return -1;
+  }
+  if (WiFi.status() != WL_CONNECTED) return -1;
+
+  WiFiClient       plain;
+  WiFiClientSecure secure;
+  HTTPClient       http;
+  if (!beginHttp(http, plain, secure, req)) return -2;
+
+  const int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    http.end();
+    return code;
+  }
+
+  // Ensure parent directories exist and write to a .part temp file first.
+  String dstPath(sd_path);
+  String tmpPath = dstPath + ".part";
+  g_board->prepareSdSpi();
+  int slash = dstPath.indexOf('/', 1);
+  while (slash > 0) {
+    String dir = dstPath.substring(0, slash);
+    if (!SD.exists(dir)) SD.mkdir(dir);
+    slash = dstPath.indexOf('/', slash + 1);
+  }
+  if (SD.exists(tmpPath)) SD.remove(tmpPath);
+  File out = SD.open(tmpPath, FILE_WRITE);
+  if (!out) {
+    http.end();
+    return -4;
+  }
+
+  constexpr size_t kChunk = 4096u;
+  uint8_t* buf = static_cast<uint8_t*>(api_psram_alloc(kChunk));
+  if (buf == nullptr) {
+    out.close();
+    http.end();
+    return -5;
+  }
+
+  const int contentLen = http.getSize();
+  const size_t totalBytes = (contentLen > 0) ? static_cast<size_t>(contentLen) : 0;
+  size_t doneBytes = 0;
+  int remaining = contentLen;
+  WiFiClient* stream = http.getStreamPtr();
+  uint32_t lastMs = millis();
+  uint32_t lastCbMs = 0;
+  bool writeOk = true;
+
+  while ((http.connected() || (stream && stream->available() > 0)) &&
+         (remaining > 0 || remaining == -1)) {
+    const size_t avail = stream ? static_cast<size_t>(stream->available()) : 0;
+    if (avail > 0) {
+      const size_t toRead = (avail > kChunk) ? kChunk : avail;
+      const int got = stream->readBytes(buf, toRead);
+      if (got > 0) {
+        lastMs = millis();
+        g_board->prepareSdSpi();
+        if (out.write(buf, static_cast<size_t>(got)) != static_cast<size_t>(got)) {
+          writeOk = false;
+          break;
+        }
+        doneBytes += static_cast<size_t>(got);
+        if (remaining > 0) remaining -= got;
+        if (cb != nullptr && (millis() - lastCbMs) >= 400u) {
+          lastCbMs = millis();
+          cb(doneBytes, totalBytes, user_ctx);
+        }
+      }
+    } else {
+      if (!http.connected() || (millis() - lastMs) > 15000u) break;
+      delay(5);
+    }
+  }
+
+  out.close();
+  api_psram_free(buf);
+  http.end();
+
+  g_board->prepareSdSpi();
+  if (!writeOk || doneBytes == 0 || (contentLen > 0 && doneBytes != static_cast<size_t>(contentLen))) {
+    SD.remove(tmpPath);
+    return -6;
+  }
+  if (SD.exists(dstPath)) SD.remove(dstPath);
+  if (!SD.rename(tmpPath, dstPath)) {
+    SD.remove(tmpPath);
+    return -7;
+  }
+  if (cb != nullptr) cb(doneBytes, totalBytes > 0 ? totalBytes : doneBytes, user_ctx);
+  return code;
+}
+
+bool api_net_partial_md5_file(const char* sd_path, char out_hex[33]) {
+  if (out_hex == nullptr) return false;
+  out_hex[0] = '\0';
+  if (g_board == nullptr || !g_board->isSdMounted() || sd_path == nullptr) return false;
+
+  g_board->prepareSdSpi();
+  File f = SD.open(sd_path, FILE_READ);
+  if (!f || f.isDirectory()) {
+    if (f) f.close();
+    return false;
+  }
+
+  uint8_t* chunk = static_cast<uint8_t*>(api_psram_alloc(1024u));
+  if (chunk == nullptr) {
+    f.close();
+    return false;
+  }
+
+  MD5Builder md5;
+  md5.begin();
+  const size_t fsize = static_cast<size_t>(f.size());
+  // Exact KOReader partialMD5 offsets: 0, 1024, 4096, 16384, ..., 1024 << 20
+  for (int i = -1; i <= 10; ++i) {
+    const uint32_t offset = (i < 0) ? 0u : (1024u << (2 * i));
+    if (offset >= fsize) break;
+    g_board->prepareSdSpi();
+    if (!f.seek(offset)) break;
+    const size_t got = f.read(chunk, 1024u);
+    if (got == 0) break;
+    md5.add(chunk, static_cast<uint16_t>(got));
+  }
+  f.close();
+  api_psram_free(chunk);
+
+  md5.calculate();
+  const String hex = md5.toString();
+  std::strncpy(out_hex, hex.c_str(), 32);
+  out_hex[32] = '\0';
+  return std::strlen(out_hex) == 32;
+}
+
+void api_net_md5_hex(const uint8_t* data, size_t len, char out_hex[33]) {
+  if (out_hex == nullptr) return;
+  MD5Builder md5;
+  md5.begin();
+  if (data != nullptr && len > 0) {
+    md5.add(const_cast<uint8_t*>(data), static_cast<uint16_t>(len));
+  }
+  md5.calculate();
+  const String hex = md5.toString();
+  std::strncpy(out_hex, hex.c_str(), 32);
+  out_hex[32] = '\0';
+}
+
 // --- Streaming ELF byte source backed by Arduino SD File ---
 
 struct SdElfSourceCtx {
@@ -625,6 +926,15 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
   g_zip_api.find_entry     = api_zip_find_entry;
   g_zip_api.extract_to_mem = api_zip_extract_to_mem;
 
+  g_net_api = PbNetApi{};
+  g_net_api.connect_wifi          = api_net_connect_wifi;
+  g_net_api.disconnect_wifi       = api_net_disconnect_wifi;
+  g_net_api.is_connected          = api_net_is_connected;
+  g_net_api.http_request          = api_net_http_request;
+  g_net_api.http_download_to_file = api_net_http_download_to_file;
+  g_net_api.partial_md5_file      = api_net_partial_md5_file;
+  g_net_api.md5_hex               = api_net_md5_hex;
+
   g_host_api = PbHostApi{};
   g_host_api.api_version      = PB_HOST_API_VERSION;
   g_host_api.board_name       = board.boardName();
@@ -664,7 +974,7 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
 
   g_host_api.ui  = &g_ui_api;
   g_host_api.zip = &g_zip_api;
-  g_host_api.net = nullptr;
+  g_host_api.net = &g_net_api;
 
   g_host_api.dir_open  = api_dir_open;
   g_host_api.dir_next  = api_dir_next;
@@ -743,6 +1053,7 @@ AppRunResult AppRuntime::runApp(const AppEntry& app, PbWakeReason wakeReason) {
   res.exit_code = esp_elf_request(&elf, 0, 1, argv);
 
   esp_elf_deinit(&elf);
+  api_net_disconnect_wifi();
   g_sleep_cb        = nullptr;
   g_sleep_ctx       = nullptr;
   g_host_api.app_id = nullptr;

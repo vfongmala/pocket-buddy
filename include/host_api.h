@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// Pocket Buddy HostApi (v2 — backwards-compatible with Core v1)
+// Pocket Buddy HostApi (v3 — backwards-compatible with Core v1 & v2)
 //
 // Stable, plain-C ABI boundary between the Base OS (flash) and dynamically
 // loaded external .elf apps on microSD (/apps/<app-id>/bin/<arch>.elf).
@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define PB_HOST_API_VERSION 2u
+#define PB_HOST_API_VERSION 3u
 
 // Hardware capability flags (matches BoardCapabilities).
 #define PB_CAP_SD            (1u << 0)
@@ -119,8 +119,47 @@ typedef struct PbZipApi {
   bool         (*extract_to_mem)(PbZipHandle* zip, size_t idx, uint8_t** out_buf, size_t* out_len);
 } PbZipApi;
 
-// Reserved for Phase 4 networking.
-typedef struct PbNetApi PbNetApi;
+// --- Extension Sub-Table: On-Demand Wi-Fi, HTTP/HTTPS & Hashing (v3) ---
+typedef struct PbHttpHeader {
+  const char* key;
+  const char* value;
+} PbHttpHeader;
+
+typedef struct PbHttpRequest {
+  const char*         method;        // "GET", "POST", "PUT" (NULL -> "GET")
+  const char*         url;           // http:// or https://
+  const char*         basic_user;    // Optional HTTP Basic Auth username
+  const char*         basic_pass;    // Optional HTTP Basic Auth password
+  const PbHttpHeader* headers;       // Optional extra headers (e.g. x-auth-user/key)
+  size_t              header_count;
+  const uint8_t*      body;          // Optional request body (POST/PUT)
+  size_t              body_len;
+  const char*         content_type;  // Optional Content-Type header
+  uint32_t            timeout_ms;    // 0 -> default 15000 ms
+} PbHttpRequest;
+
+typedef void (*PbDownloadProgressCb)(size_t bytes_done, size_t total_bytes, void* user_ctx);
+
+typedef struct PbNetApi {
+  bool (*connect_wifi)(uint32_t timeout_ms);
+  void (*disconnect_wifi)(void);
+  bool (*is_connected)(void);
+
+  // Performs an HTTP/HTTPS request and stores the NUL-terminated response body in PSRAM.
+  // Caller frees *out_body via host->psram_free(). Returns HTTP status code or < 0 on error.
+  int  (*http_request)(const PbHttpRequest* req, uint8_t** out_body, size_t* out_len);
+
+  // Streams an HTTP/HTTPS response directly to a microSD file via a temporary .part file.
+  // Returns HTTP status code (e.g. 200) or < 0 on error.
+  int  (*http_download_to_file)(const PbHttpRequest* req, const char* sd_path,
+                                PbDownloadProgressCb cb, void* user_ctx);
+
+  // Computes KOReader's partial-MD5 document digest (32 lowercase hex chars + NUL).
+  bool (*partial_md5_file)(const char* sd_path, char out_hex[33]);
+
+  // Computes standard MD5 hex digest (32 lowercase hex chars + NUL) of a memory buffer.
+  void (*md5_hex)(const uint8_t* data, size_t len, char out_hex[33]);
+} PbNetApi;
 
 typedef struct PbHostApi {
   // --- Metadata & Capabilities (v1) ---
