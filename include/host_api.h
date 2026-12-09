@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// Pocket Buddy HostApi (Core v1)
+// Pocket Buddy HostApi (v2 — backwards-compatible with Core v1)
 //
 // Stable, plain-C ABI boundary between the Base OS (flash) and dynamically
 // loaded external .elf apps on microSD (/apps/<app-id>/bin/<arch>.elf).
@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define PB_HOST_API_VERSION 1u
+#define PB_HOST_API_VERSION 2u
 
 // Hardware capability flags (matches BoardCapabilities).
 #define PB_CAP_SD            (1u << 0)
@@ -71,18 +71,59 @@ typedef struct PbTextBounds {
   uint16_t height;
 } PbTextBounds;
 
+typedef struct PbDirEntry {
+  char     name[96];
+  uint32_t size_bytes;
+  bool     is_dir;
+} PbDirEntry;
+
 typedef struct PbFileHandle PbFileHandle;
+typedef struct PbDirHandle  PbDirHandle;
+typedef struct PbZipHandle  PbZipHandle;
 
 // Callback an app may register so Base OS can let it persist state before deep sleep.
 typedef void (*PbSleepCallback)(void* user_ctx);
 
-// Versioned extension sub-tables (NULL in Core v1; populated in Phases 2-4).
-typedef struct PbUiApi  PbUiApi;
-typedef struct PbZipApi PbZipApi;
+// --- Extension Sub-Table: UI, TTF Typography & Dithered Images (v2) ---
+typedef struct PbUiApi {
+  // Pixel-height UTF-8 typography (backed by active .ttf font or bitmap fallback).
+  void     (*draw_text_px)(int16_t x, int16_t y, const char* utf8, uint16_t px_height, PbColor color);
+  uint16_t (*measure_text_px)(const char* utf8, uint16_t px_height);
+  uint16_t (*line_height_px)(uint16_t px_height);
+
+  // Image probing & 1-bit Floyd-Steinberg dithered rendering (JPEG/PNG/BMP/GIF).
+  bool (*probe_image_mem)(const uint8_t* data, size_t len, uint16_t* out_w, uint16_t* out_h);
+  bool (*draw_image_mem)(int16_t x, int16_t y, uint16_t max_w, uint16_t max_h,
+                         const uint8_t* data, size_t len,
+                         uint16_t* out_drawn_w, uint16_t* out_drawn_h);
+
+  // Reusable e-ink chrome helpers.
+  void (*draw_header)(const char* title, const char* right_text);
+  void (*draw_footer)(const char* line1, const char* line2);
+  void (*draw_row)(int16_t y, int16_t row_h, const char* left, const char* right, bool selected);
+  void (*draw_progress_bar)(int16_t x, int16_t y, int16_t w, int16_t h, uint8_t percent);
+
+  // Loads a TrueType font from microSD (e.g. "/fonts/EBGaramond.ttf" or "EBGaramond.ttf").
+  // Pass NULL or "" to revert to the built-in bitmap fallback.
+  bool (*set_font)(const char* ttf_path);
+} PbUiApi;
+
+// --- Extension Sub-Table: ZIP Archive Reader (v2, PSRAM-backed) ---
+typedef struct PbZipApi {
+  PbZipHandle* (*open)(const char* sd_path);
+  void         (*close)(PbZipHandle* zip);
+  size_t       (*entry_count)(PbZipHandle* zip);
+  const char*  (*entry_name)(PbZipHandle* zip, size_t idx);
+  int          (*find_entry)(PbZipHandle* zip, const char* name);
+  // Allocates uncompressed bytes in PSRAM (NUL-terminated); caller frees via host->psram_free().
+  bool         (*extract_to_mem)(PbZipHandle* zip, size_t idx, uint8_t** out_buf, size_t* out_len);
+} PbZipApi;
+
+// Reserved for Phase 4 networking.
 typedef struct PbNetApi PbNetApi;
 
 typedef struct PbHostApi {
-  // --- Metadata & Capabilities ---
+  // --- Metadata & Capabilities (v1) ---
   uint32_t     api_version;       // PB_HOST_API_VERSION
   const char*  board_name;        // e.g. "reterminal_sticky"
   const char*  chip_arch;         // e.g. "esp32s3"
@@ -90,10 +131,10 @@ typedef struct PbHostApi {
   uint16_t     screen_width;
   uint16_t     screen_height;
   PbWakeReason wake_reason;
-  const char*  app_id;            // Active app's ID (e.g. "com.pocketbuddy.room")
+  const char*  app_id;            // Active app's ID (e.g. "com.pocketbuddy.reader")
   uint8_t      font_size_preset;  // Global Base OS font size preset (1=Small, 2=Med, 3=Large)
 
-  // --- Display & Typography (Base OS enforces panel safety) ---
+  // --- Display & Typography (v1, Base OS enforces panel safety) ---
   void         (*clear)(PbColor color);
   void         (*draw_pixel)(int16_t x, int16_t y, PbColor color);
   void         (*draw_line)(int16_t x0, int16_t y0, int16_t x1, int16_t y1, PbColor color);
@@ -103,13 +144,13 @@ typedef struct PbHostApi {
   PbTextBounds (*measure_text)(const char* text, uint8_t size);
   void         (*refresh)(bool force_full);
 
-  // --- Input & Timing ---
+  // --- Input & Timing (v1) ---
   PbEvent  (*poll_event)(void);
   PbEvent  (*wait_event)(uint32_t timeout_ms);  // Light-sleeps while idle
   uint32_t (*millis)(void);
   void     (*delay_ms)(uint32_t ms);
 
-  // --- Storage (paths relative to SD root, e.g. "/data/<app-id>/state.json") ---
+  // --- Storage (v1) ---
   PbFileHandle* (*file_open)(const char* path, const char* mode);
   size_t        (*file_read)(PbFileHandle* f, void* dst, size_t len);
   size_t        (*file_write)(PbFileHandle* f, const void* src, size_t len);
@@ -119,25 +160,29 @@ typedef struct PbHostApi {
   bool          (*file_exists)(const char* path);
   bool          (*mkdir)(const char* path);
 
-  // --- Memory (PSRAM-backed allocations for large buffers/books) ---
+  // --- Memory (v1, PSRAM-backed) ---
   void* (*psram_alloc)(size_t bytes);
   void  (*psram_free)(void* ptr);
 
-  // --- Power, Sensors & Logging ---
+  // --- Power, Sensors & Logging (v1) ---
   PbBattery      (*read_battery)(void);
   PbTempHumidity (*read_temp_humidity)(void);
   void           (*set_sleep_callback)(PbSleepCallback cb, void* user_ctx);
   void           (*request_sleep)(void);
   void           (*log)(const char* tag, const char* msg);
 
-  // --- Versioned Extension Sub-Tables (NULL until implemented) ---
+  // --- Versioned Extension Sub-Tables (v1 slots; ui & zip populated in v2) ---
   const PbUiApi*  ui;
   const PbZipApi* zip;
   const PbNetApi* net;
+
+  // --- Directory Iteration (appended in v2) ---
+  PbDirHandle* (*dir_open)(const char* path);
+  bool         (*dir_next)(PbDirHandle* dir, PbDirEntry* out);
+  void         (*dir_close)(PbDirHandle* dir);
 } PbHostApi;
 
 // Symbol exported by Base OS to external .elf apps via esp_elf_register_symbol().
-// External apps call pb_get_host_api() inside main() to obtain the HostApi table.
 const PbHostApi* pb_get_host_api(void);
 
 #ifdef __cplusplus

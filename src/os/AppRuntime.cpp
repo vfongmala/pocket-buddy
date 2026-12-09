@@ -6,11 +6,21 @@
 #include <cstring>
 #include <esp_heap_caps.h>
 
+#include "ImageRenderer.h"
 #include "SleepScreen.h"
+#include "ZipArchive.h"
 #include "esp_elf.h"
 
 struct PbFileHandle {
   File file;
+};
+
+struct PbDirHandle {
+  File dir;
+};
+
+struct PbZipHandle {
+  pocketbuddy::ZipArchive zip;
 };
 
 namespace {
@@ -19,7 +29,10 @@ using namespace pocketbuddy;
 
 BoardHal*             g_board       = nullptr;
 const SystemSettings* g_settings    = nullptr;
+TtfFontEngine*        g_font_engine = nullptr;
 PbHostApi             g_host_api    = {};
+PbUiApi               g_ui_api      = {};
+PbZipApi              g_zip_api     = {};
 PbSleepCallback       g_sleep_cb    = nullptr;
 void*                 g_sleep_ctx   = nullptr;
 uint32_t              g_app_idle_ms = 0;
@@ -321,6 +334,210 @@ void api_log(const char* tag, const char* msg) {
   Serial.printf("[%s] %s\n", tag ? tag : "app", msg ? msg : "");
 }
 
+// --- HostApi v2: Directory iteration ---
+
+PbDirHandle* api_dir_open(const char* path) {
+  if (g_board == nullptr || !g_board->isSdMounted() || path == nullptr) {
+    return nullptr;
+  }
+  g_board->prepareSdSpi();
+  File d = SD.open(path);
+  if (!d || !d.isDirectory()) {
+    if (d) d.close();
+    return nullptr;
+  }
+  return new PbDirHandle{std::move(d)};
+}
+
+bool api_dir_next(PbDirHandle* dir, PbDirEntry* out) {
+  if (g_board == nullptr || dir == nullptr || out == nullptr) {
+    return false;
+  }
+  g_board->prepareSdSpi();
+  while (true) {
+    File entry = dir->dir.openNextFile();
+    if (!entry) return false;
+    const char* rawName = entry.name();
+    const char* slash   = (rawName != nullptr) ? std::strrchr(rawName, '/') : nullptr;
+    const char* base    = (slash != nullptr) ? (slash + 1) : rawName;
+    const bool isDir    = entry.isDirectory();
+    const uint32_t sz   = static_cast<uint32_t>(entry.size());
+    entry.close();
+
+    if (base == nullptr || base[0] == '\0' || base[0] == '.') {
+      continue;
+    }
+    std::memset(out, 0, sizeof(*out));
+    std::strncpy(out->name, base, sizeof(out->name) - 1);
+    out->size_bytes = sz;
+    out->is_dir     = isDir;
+    return true;
+  }
+}
+
+void api_dir_close(PbDirHandle* dir) {
+  if (dir != nullptr) {
+    dir->dir.close();
+    delete dir;
+  }
+}
+
+// --- HostApi v2: PbZipApi ---
+
+PbZipHandle* api_zip_open(const char* sd_path) {
+  if (g_board == nullptr || sd_path == nullptr) return nullptr;
+  auto* h = new PbZipHandle();
+  if (!h->zip.open(*g_board, sd_path)) {
+    delete h;
+    return nullptr;
+  }
+  return h;
+}
+
+void api_zip_close(PbZipHandle* zip) {
+  if (zip != nullptr) {
+    zip->zip.close();
+    delete zip;
+  }
+}
+
+size_t api_zip_entry_count(PbZipHandle* zip) {
+  return (zip != nullptr) ? zip->zip.entryCount() : 0;
+}
+
+const char* api_zip_entry_name(PbZipHandle* zip, size_t idx) {
+  if (zip == nullptr || idx >= zip->zip.entryCount()) return nullptr;
+  return zip->zip.entry(idx).name;
+}
+
+int api_zip_find_entry(PbZipHandle* zip, const char* name) {
+  if (zip == nullptr || name == nullptr) return -1;
+  return zip->zip.findEntry(name);
+}
+
+bool api_zip_extract_to_mem(PbZipHandle* zip, size_t idx, uint8_t** out_buf, size_t* out_len) {
+  if (zip == nullptr) return false;
+  return zip->zip.extractToMemory(idx, out_buf, out_len);
+}
+
+// --- HostApi v2: PbUiApi (TTF typography, dithered images & chrome) ---
+
+void api_ui_draw_text_px(int16_t x, int16_t y, const char* utf8, uint16_t px_height, PbColor color) {
+  if (g_board == nullptr || g_font_engine == nullptr) return;
+  g_font_engine->drawText(g_board->gfx(), x, y, utf8, px_height, toGfxColor(color));
+}
+
+uint16_t api_ui_measure_text_px(const char* utf8, uint16_t px_height) {
+  if (g_font_engine == nullptr) return 0;
+  return g_font_engine->measureText(utf8, px_height);
+}
+
+uint16_t api_ui_line_height_px(uint16_t px_height) {
+  if (g_font_engine == nullptr) return px_height + 4;
+  return g_font_engine->lineHeight(px_height);
+}
+
+bool api_ui_set_font(const char* ttf_path) {
+  if (g_board == nullptr || g_font_engine == nullptr) return false;
+  if (ttf_path == nullptr || ttf_path[0] == '\0') {
+    g_font_engine->unload();
+    return true;
+  }
+  return g_font_engine->loadFromSd(*g_board, ttf_path);
+}
+
+bool api_ui_probe_image_mem(const uint8_t* data, size_t len, uint16_t* out_w, uint16_t* out_h) {
+  return ImageRenderer::probe(data, len, out_w, out_h);
+}
+
+bool api_ui_draw_image_mem(int16_t x, int16_t y, uint16_t max_w, uint16_t max_h,
+                           const uint8_t* data, size_t len,
+                           uint16_t* out_drawn_w, uint16_t* out_drawn_h) {
+  if (g_board == nullptr) return false;
+  return ImageRenderer::draw(g_board->gfx(), x, y, max_w, max_h, data, len, out_drawn_w, out_drawn_h);
+}
+
+void api_ui_draw_header(const char* title, const char* right_text) {
+  if (g_board == nullptr) return;
+  Adafruit_GFX& gfx = g_board->gfx();
+  const int16_t w = static_cast<int16_t>(g_board->screenWidth());
+  gfx.fillRect(0, 0, w, 48, kColorBlack);
+  gfx.setTextWrap(false);
+  gfx.setTextSize(2);
+  gfx.setTextColor(kColorWhite);
+  if (title != nullptr) {
+    gfx.setCursor(16, 16);
+    gfx.print(title);
+  }
+  if (right_text != nullptr && right_text[0] != '\0') {
+    int16_t x1 = 0, y1 = 0;
+    uint16_t tw = 0, th = 0;
+    gfx.getTextBounds(right_text, 0, 0, &x1, &y1, &tw, &th);
+    gfx.setCursor(w - static_cast<int16_t>(tw) - 16, 16);
+    gfx.print(right_text);
+  }
+  gfx.setTextColor(kColorBlack);
+}
+
+void api_ui_draw_footer(const char* line1, const char* line2) {
+  if (g_board == nullptr) return;
+  Adafruit_GFX& gfx = g_board->gfx();
+  const int16_t w = static_cast<int16_t>(g_board->screenWidth());
+  const int16_t h = static_cast<int16_t>(g_board->screenHeight());
+  const int16_t y = (line2 != nullptr && line2[0] != '\0') ? (h - 68) : (h - 42);
+  gfx.drawFastHLine(16, y, w - 32, kColorBlack);
+  gfx.setTextWrap(false);
+  gfx.setTextSize(2);
+  gfx.setTextColor(kColorBlack);
+  if (line1 != nullptr) {
+    gfx.setCursor(16, y + 12);
+    gfx.print(line1);
+  }
+  if (line2 != nullptr && line2[0] != '\0') {
+    gfx.setCursor(16, y + 38);
+    gfx.print(line2);
+  }
+}
+
+void api_ui_draw_row(int16_t y, int16_t row_h, const char* left, const char* right, bool selected) {
+  if (g_board == nullptr) return;
+  Adafruit_GFX& gfx = g_board->gfx();
+  const int16_t w = static_cast<int16_t>(g_board->screenWidth());
+  const int16_t textY = y + (row_h - 16) / 2;
+
+  gfx.setTextColor(kColorBlack);
+  gfx.drawRect(16, y, w - 32, row_h, kColorBlack);
+  if (selected) {
+    gfx.drawRect(18, y + 2, w - 36, row_h - 4, kColorBlack);
+    gfx.fillRect(16, y, 8, row_h, kColorBlack);
+  }
+
+  gfx.setTextWrap(false);
+  gfx.setTextSize(2);
+  gfx.setCursor(32, textY);
+  if (selected) gfx.print("> ");
+  if (left != nullptr) gfx.print(left);
+
+  if (right != nullptr && right[0] != '\0') {
+    int16_t x1 = 0, y1 = 0;
+    uint16_t tw = 0, th = 0;
+    gfx.getTextBounds(right, 0, 0, &x1, &y1, &tw, &th);
+    gfx.setCursor(w - static_cast<int16_t>(tw) - 24, textY);
+    gfx.print(right);
+  }
+}
+
+void api_ui_draw_progress_bar(int16_t x, int16_t y, int16_t w, int16_t h, uint8_t percent) {
+  if (g_board == nullptr || w <= 2 || h <= 2) return;
+  Adafruit_GFX& gfx = g_board->gfx();
+  if (percent > 100) percent = 100;
+  gfx.drawRect(x, y, w, h, kColorBlack);
+  const int16_t fillW = static_cast<int16_t>((static_cast<int32_t>(w - 2) * percent) / 100);
+  if (fillW > 0) {
+    gfx.fillRect(x + 1, y + 1, fillW, h - 2, kColorBlack);
+  }
+}
+
 // --- Streaming ELF byte source backed by Arduino SD File ---
 
 struct SdElfSourceCtx {
@@ -357,6 +574,14 @@ void sdElfClose(void* ctx) {
 // Symbol table exposed to all dynamically loaded .elf apps.
 static const struct esp_elfsym kPocketBuddySymbols[] = {
     ESP_ELFSYM_EXPORT(pb_get_host_api),
+    ESP_ELFSYM_EXPORT(snprintf),
+    ESP_ELFSYM_EXPORT(vsnprintf),
+    ESP_ELFSYM_EXPORT(strcpy),
+    ESP_ELFSYM_EXPORT(strncpy),
+    ESP_ELFSYM_EXPORT(strncmp),
+    ESP_ELFSYM_EXPORT(strstr),
+    ESP_ELFSYM_EXPORT(memmove),
+    ESP_ELFSYM_EXPORT(memcmp),
     ESP_ELFSYM_END,
 };
 
@@ -368,9 +593,30 @@ extern "C" const PbHostApi* pb_get_host_api(void) {
 
 namespace pocketbuddy {
 
-void AppRuntime::init(BoardHal& board, const SystemSettings& settings) {
-  g_board    = &board;
-  g_settings = &settings;
+void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEngine& fontEngine) {
+  g_board       = &board;
+  g_settings    = &settings;
+  g_font_engine = &fontEngine;
+
+  g_ui_api = PbUiApi{};
+  g_ui_api.draw_text_px      = api_ui_draw_text_px;
+  g_ui_api.measure_text_px   = api_ui_measure_text_px;
+  g_ui_api.line_height_px    = api_ui_line_height_px;
+  g_ui_api.probe_image_mem   = api_ui_probe_image_mem;
+  g_ui_api.draw_image_mem    = api_ui_draw_image_mem;
+  g_ui_api.draw_header       = api_ui_draw_header;
+  g_ui_api.draw_footer       = api_ui_draw_footer;
+  g_ui_api.draw_row          = api_ui_draw_row;
+  g_ui_api.draw_progress_bar = api_ui_draw_progress_bar;
+  g_ui_api.set_font          = api_ui_set_font;
+
+  g_zip_api = PbZipApi{};
+  g_zip_api.open           = api_zip_open;
+  g_zip_api.close          = api_zip_close;
+  g_zip_api.entry_count    = api_zip_entry_count;
+  g_zip_api.entry_name     = api_zip_entry_name;
+  g_zip_api.find_entry     = api_zip_find_entry;
+  g_zip_api.extract_to_mem = api_zip_extract_to_mem;
 
   g_host_api = PbHostApi{};
   g_host_api.api_version      = PB_HOST_API_VERSION;
@@ -408,6 +654,14 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings) {
   g_host_api.set_sleep_callback = api_set_sleep_callback;
   g_host_api.request_sleep      = api_request_sleep;
   g_host_api.log                = api_log;
+
+  g_host_api.ui  = &g_ui_api;
+  g_host_api.zip = &g_zip_api;
+  g_host_api.net = nullptr;
+
+  g_host_api.dir_open  = api_dir_open;
+  g_host_api.dir_next  = api_dir_next;
+  g_host_api.dir_close = api_dir_close;
 
   const int rc = esp_elf_register_symbol(kPocketBuddySymbols);
   Serial.printf("[runtime] Registered HostApi v%u symbol table (rc=%d)\n",
