@@ -68,8 +68,8 @@ Aligned with the full ecosystem spec in [pocket-buddy-spec.md](../../../docs/poc
 ### Phase 3: Connectivity, Local HTTP/Web UI & Dual-Slot OTA
 - [x] Wi-Fi STA + SoftAP (`PocketBuddy-XXXX`) fallback + mDNS (`pocket-buddy.local`) Connect Mode screen
 - [x] Local REST API + built-in Browser Web UI (`/api/info`, `/api/apps`, `/api/upload`, `/api/wifi`)
+- [x] `.pba` ZIP bundle installer/uninstaller (validates `min_host_api`, `requires`, chip arch; PSRAM-backed `miniz` inflate)
 - [ ] QR code on Connect Mode screen + `/api/settings` & `/api/ota` endpoints
-- [ ] `.pba` ZIP bundle installer/uninstaller (validates `min_host_api`, `requires`, chip arch)
 - [ ] Dual-slot OTA with automatic rollback (`esp_ota_mark_app_valid_cancel_rollback()`), supporting both GitHub Releases pull and local HTTP push
 - [ ] Create `pocket-buddy-registry` repo (GitHub Pages `firmware.json`, `apps.json`, and Web Serial initial flasher)
 

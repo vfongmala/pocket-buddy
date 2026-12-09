@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "AppInstaller.h"
 #include "host_api.h"
 
 namespace pocketbuddy {
@@ -36,36 +37,6 @@ void ensureParentDirs(BoardHal& board, const String& filePath) {
     }
     slash = filePath.indexOf('/', slash + 1);
   }
-}
-
-bool removeRecursive(BoardHal& board, const String& path) {
-  board.prepareSdSpi();
-  File f = SD.open(path);
-  if (!f) return false;
-  if (!f.isDirectory()) {
-    f.close();
-    return SD.remove(path);
-  }
-
-  while (true) {
-    File child = f.openNextFile();
-    if (!child) break;
-    String childPath = child.name();
-    if (!childPath.startsWith("/")) {
-      childPath = path + "/" + childPath;
-    }
-    const bool isDir = child.isDirectory();
-    child.close();
-    if (isDir) {
-      removeRecursive(board, childPath);
-    } else {
-      board.prepareSdSpi();
-      SD.remove(childPath);
-    }
-  }
-  f.close();
-  board.prepareSdSpi();
-  return SD.rmdir(path);
 }
 
 const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
@@ -98,12 +69,10 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
 </div>
 
 <div class="card">
-  <h2>Install / Update App (.elf + manifest.json)</h2>
-  <label>manifest.json</label>
-  <input type="file" id="mfFile" accept=".json">
-  <label>esp32s3.elf</label>
-  <input type="file" id="elfFile" accept=".elf">
-  <button onclick="installApp()">Upload App to microSD</button>
+  <h2>Install / Update App (.pba)</h2>
+  <label>Select a .pba app bundle (one file)</label>
+  <input type="file" id="pbaFile" accept=".pba,.zip">
+  <button onclick="installPba()">Install App</button>
 </div>
 
 <div class="card">
@@ -148,18 +117,17 @@ async function uploadTo(path, file) {
   const res = await fetch('/api/upload?path=' + encodeURIComponent(path), { method: 'POST', body: fd });
   if (!res.ok) throw new Error(await res.text());
 }
-async function installApp() {
+async function installPba() {
   try {
-    const mf = document.getElementById('mfFile').files[0];
-    const elf = document.getElementById('elfFile').files[0];
-    if (!mf || !elf) return log('Select both manifest.json and esp32s3.elf.');
-    const meta = JSON.parse(await mf.text());
-    const id = meta.id;
-    const binRel = (meta.binaries && meta.binaries.esp32s3) || 'bin/esp32s3.elf';
-    log(`Uploading ${id}...`);
-    await uploadTo(`/apps/${id}/manifest.json`, mf);
-    await uploadTo(`/apps/${id}/${binRel}`, elf);
-    log(`Installed ${meta.name || id}! Exit Connect Mode on Sticky to launch.`);
+    const f = document.getElementById('pbaFile').files[0];
+    if (!f) return log('Select a .pba file first.');
+    log(`Installing ${f.name}...`);
+    const fd = new FormData();
+    fd.append('file', f, f.name);
+    const res = await fetch('/api/apps', { method: 'POST', body: fd });
+    const txt = await res.text();
+    if (!res.ok) throw new Error(txt);
+    log(txt + ' Exit Connect Mode on Sticky to launch.');
     await refresh();
   } catch (e) { log('Error: ' + e.message); }
 }
@@ -375,7 +343,7 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
       return;
     }
     const String dir = "/apps/" + id;
-    if (removeRecursive(board, dir)) {
+    if (AppInstaller::removeRecursive(board, dir.c_str())) {
       registry.scan(board);
       std::snprintf(lastStatus, sizeof(lastStatus), "Removed: %.36s", id.c_str());
       needsUiUpdate = true;
@@ -384,6 +352,67 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
       server.send(404, "text/plain", "Not found");
     }
   });
+
+  // Single-file .pba bundle installer: streams upload to /apps/.incoming.pba, validates & unpacks.
+  static constexpr const char* kTempPbaPath = "/apps/.incoming.pba";
+  server.on(
+      "/api/apps", HTTP_POST,
+      [&]() {
+        if (!uploadOk) {
+          server.send(500, "text/plain", "Upload failed (check microSD)");
+          return;
+        }
+        const InstallResult ir = AppInstaller::installPba(board, kTempPbaPath);
+        board.prepareSdSpi();
+        SD.remove(kTempPbaPath);
+        if (ir.ok) {
+          registry.scan(board);
+          std::snprintf(lastStatus, sizeof(lastStatus), "Installed: %.32s", ir.app_name);
+          needsUiUpdate = true;
+          char msg[128];
+          std::snprintf(msg, sizeof(msg), "Installed %s (%s)!", ir.app_name, ir.app_id);
+          server.send(200, "text/plain", msg);
+        } else {
+          std::snprintf(lastStatus, sizeof(lastStatus), "Err: %.38s", ir.error);
+          needsUiUpdate = true;
+          server.send(400, "text/plain", ir.error[0] ? ir.error : "Install failed");
+        }
+      },
+      [&]() {
+        HTTPUpload& up = server.upload();
+        if (up.status == UPLOAD_FILE_START) {
+          uploadOk    = false;
+          uploadBytes = 0;
+          if (board.isSdMounted()) {
+            ensureParentDirs(board, kTempPbaPath);
+            board.prepareSdSpi();
+            if (SD.exists(kTempPbaPath)) {
+              SD.remove(kTempPbaPath);
+            }
+            uploadFile = SD.open(kTempPbaPath, FILE_WRITE);
+            uploadOk   = static_cast<bool>(uploadFile);
+            Serial.printf("[wifi] .pba upload start (ok=%d)\n", uploadOk ? 1 : 0);
+          }
+        } else if (up.status == UPLOAD_FILE_WRITE) {
+          if (uploadOk && uploadFile) {
+            board.prepareSdSpi();
+            const size_t written = uploadFile.write(up.buf, up.currentSize);
+            uploadBytes += written;
+            if (written != up.currentSize) {
+              uploadOk = false;
+            }
+          }
+        } else if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED) {
+          if (uploadFile) {
+            uploadFile.close();
+          }
+          if (up.status == UPLOAD_FILE_ABORTED) {
+            uploadOk = false;
+          }
+          Serial.printf("[wifi] .pba upload done (%u bytes, ok=%d)\n",
+                        static_cast<unsigned>(uploadBytes), uploadOk ? 1 : 0);
+        }
+      });
 
   server.on(
       "/api/upload", HTTP_POST,
