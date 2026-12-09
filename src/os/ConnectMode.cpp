@@ -10,7 +10,11 @@
 #include <cstring>
 
 #include "AppInstaller.h"
+#include "AppRuntime.h"
+#include "OtaUpdater.h"
+#include "QrRenderer.h"
 #include "host_api.h"
+#include "version.h"
 
 namespace pocketbuddy {
 
@@ -51,8 +55,9 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
   .card{background:#fff;border:1px solid #ddd;border-radius:10px;padding:16px;margin-bottom:16px}
   h2{margin:0 0 12px;font-size:17px}
   label{display:block;font-size:13px;font-weight:600;margin:8px 0 4px}
-  input[type=text],input[type=password],input[type=file]{width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px}
-  button{background:#111;color:#fff;border:0;border-radius:6px;padding:9px 14px;cursor:pointer;font-weight:600}
+  input[type=text],input[type=password],input[type=file],select{width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:6px;margin-bottom:8px;background:#fff}
+  button{background:#111;color:#fff;border:0;border-radius:6px;padding:9px 14px;cursor:pointer;font-weight:600;margin-right:6px}
+  button.secondary{background:#4b5563}
   button.danger{background:#b91c1c;padding:5px 10px;font-size:12px}
   .row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #eee}
   .row:last-child{border-bottom:0}
@@ -84,6 +89,39 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
 </div>
 
 <div class="card">
+  <h2>Device Settings</h2>
+  <label>Base OS Font Size</label>
+  <select id="setFontSz">
+    <option value="1">Small</option>
+    <option value="2">Medium</option>
+    <option value="3">Large</option>
+  </select>
+  <label>Sleep Timeout</label>
+  <select id="setTimeout">
+    <option value="60">1 min</option>
+    <option value="180">3 min</option>
+    <option value="300">5 min</option>
+    <option value="600">10 min</option>
+    <option value="0">Never</option>
+  </select>
+  <label>Sleep Wallpaper</label>
+  <select id="setWallpaper">
+    <option value="0">Minimal</option>
+    <option value="1">Geometric</option>
+    <option value="2">Blank</option>
+  </select>
+  <button onclick="saveSettings()">Save Settings</button>
+</div>
+
+<div class="card">
+  <h2>Firmware Update (Dual-Slot OTA)</h2>
+  <label>Local Push: upload firmware .bin</label>
+  <input type="file" id="otaFile" accept=".bin">
+  <button onclick="pushOta()">Flash Local .bin</button>
+  <button class="secondary" onclick="pullOta()">Check Online Update</button>
+</div>
+
+<div class="card">
   <h2>Home Wi-Fi (optional)</h2>
   <label>SSID</label>
   <input type="text" id="ssid" placeholder="Your Wi-Fi network">
@@ -102,14 +140,21 @@ const log = (m) => { document.getElementById('log').textContent = m; };
 async function refresh() {
   const info = await (await fetch('/api/info')).json();
   document.getElementById('info').textContent =
-    `${info.board} (${info.arch}) · HostApi v${info.host_api} · SD: ${info.sd_mounted ? 'OK' : 'None'} · Battery: ${info.battery_percent}%`;
+    `FW ${info.firmware_version} (${info.ota_slot}) · ${info.board} · HostApi v${info.host_api} · SD: ${info.sd_mounted ? 'OK' : 'None'} · Battery: ${info.battery_percent}%`;
   const apps = await (await fetch('/api/apps')).json();
   const el = document.getElementById('apps');
-  if (!apps.length) { el.textContent = 'No apps installed yet.'; return; }
-  el.innerHTML = apps.map(a =>
-    `<div class="row"><div><b>${a.name}</b> <small>${a.version} (${a.id})</small></div>` +
-    `<button class="danger" onclick="delApp('${a.id}')">Remove</button></div>`
-  ).join('');
+  if (!apps.length) { el.textContent = 'No apps installed yet.'; }
+  else {
+    el.innerHTML = apps.map(a =>
+      `<div class="row"><div><b>${a.name}</b> <small>${a.version} (${a.id})</small></div>` +
+      `<button class="danger" onclick="delApp('${a.id}')">Remove</button></div>`
+    ).join('');
+  }
+  const st = await (await fetch('/api/settings')).json();
+  document.getElementById('setFontSz').value = String(st.font_size_preset);
+  document.getElementById('setTimeout').value = String(st.sleep_timeout_sec);
+  document.getElementById('setWallpaper').value = String(st.sleep_wallpaper);
+  if (st.wifi_ssid) document.getElementById('ssid').value = st.wifi_ssid;
 }
 async function uploadTo(path, file) {
   const fd = new FormData();
@@ -143,6 +188,43 @@ async function uploadRaw() {
     await refresh();
   } catch (e) { log('Error: ' + e.message); }
 }
+async function saveSettings() {
+  try {
+    const body = {
+      font_size_preset: Number(document.getElementById('setFontSz').value),
+      sleep_timeout_sec: Number(document.getElementById('setTimeout').value),
+      sleep_wallpaper: Number(document.getElementById('setWallpaper').value)
+    };
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    log(await res.text());
+  } catch (e) { log('Error: ' + e.message); }
+}
+async function pushOta() {
+  try {
+    const f = document.getElementById('otaFile').files[0];
+    if (!f) return log('Select a firmware .bin file first.');
+    log(`Uploading ${f.name} (${f.size} bytes) to inactive OTA slot...`);
+    const fd = new FormData();
+    fd.append('file', f, f.name);
+    const res = await fetch('/api/ota', { method: 'POST', body: fd });
+    const txt = await res.text();
+    if (!res.ok) throw new Error(txt);
+    log(txt);
+  } catch (e) { log('OTA Error: ' + e.message); }
+}
+async function pullOta() {
+  try {
+    log('Checking pocket-buddy-hub for firmware updates...');
+    const res = await fetch('/api/ota/pull', { method: 'POST', body: '{}' });
+    const txt = await res.text();
+    if (!res.ok) throw new Error(txt);
+    log(txt);
+  } catch (e) { log('Online OTA Error: ' + e.message); }
+}
 async function delApp(id) {
   log(`Removing ${id}...`);
   await fetch('/api/apps?id=' + encodeURIComponent(id), { method: 'DELETE' });
@@ -166,6 +248,7 @@ refresh();
 
 void drawConnectScreen(BoardHal& board,
                        bool isApMode,
+                       bool showUrlQr,
                        const char* ssid,
                        const char* pass,
                        const char* ipStr,
@@ -185,14 +268,14 @@ void drawConnectScreen(BoardHal& board,
   gfx.print("Connect Mode (Wi-Fi)");
 
   gfx.setTextColor(kColorBlack);
-  int16_t y = 80;
-  char buf[80];
+  int16_t y = 68;
+  char buf[96];
 
   auto line = [&](const char* txt, uint8_t sz = 2) {
     gfx.setTextSize(sz);
     gfx.setCursor(20, y);
     gfx.print(txt);
-    y += (sz * 8) + 14;
+    y += (sz * 8) + 10;
   };
 
   line(isApMode ? "Mode: Hotspot (SoftAP)" : "Mode: Home Wi-Fi (STA)");
@@ -205,28 +288,50 @@ void drawConnectScreen(BoardHal& board,
     line(buf);
   }
 
-  y += 12;
-  gfx.drawRect(16, y, w - 32, 108, kColorBlack);
-  gfx.drawRect(18, y + 2, w - 36, 104, kColorBlack);
-  gfx.setTextSize(2);
-  gfx.setCursor(28, y + 16);
-  gfx.print("Open in browser:");
-  std::snprintf(buf, sizeof(buf), "http://%s", ipStr);
-  gfx.setCursor(28, y + 48);
-  gfx.print(buf);
-  gfx.setCursor(28, y + 76);
-  gfx.print("http://pocket-buddy.local");
-  y += 128;
-
-  std::snprintf(buf, sizeof(buf), "microSD: %s", board.isSdMounted() ? "Ready" : "NOT MOUNTED");
+  std::snprintf(buf, sizeof(buf), "URL:  http://%s", ipStr);
   line(buf);
 
+  std::snprintf(buf, sizeof(buf), "SD: %s   FW: %s (%s)",
+                board.isSdMounted() ? "OK" : "NONE",
+                PB_FIRMWARE_VERSION,
+                OtaUpdater::runningSlotLabel());
+  line(buf);
+
+  // QR Code block
+  if (ipStr != nullptr && std::strcmp(ipStr, "connecting...") != 0) {
+    char qrPayload[128] = {};
+    const char* qrLabel = "";
+    if (isApMode && !showUrlQr) {
+      std::snprintf(qrPayload, sizeof(qrPayload), "WIFI:T:WPA;S:%s;P:%s;;",
+                    ssid, pass ? pass : "");
+      qrLabel = "1. Scan to Join Wi-Fi";
+    } else {
+      std::snprintf(qrPayload, sizeof(qrPayload), "http://%s/", ipStr);
+      qrLabel = isApMode ? "2. Scan to Open Web UI" : "Scan to Open Web UI";
+    }
+
+    y += 6;
+    const int16_t qrBox = 240;
+    const int16_t qrX   = (w - qrBox) / 2;
+    gfx.drawRect(qrX - 4, y - 4, qrBox + 8, qrBox + 8, kColorBlack);
+    QrRenderer::draw(gfx, qrX, y, qrBox, qrPayload, kColorBlack, kColorWhite);
+    y += qrBox + 12;
+
+    int16_t x1 = 0, y1 = 0;
+    uint16_t tw = 0, th = 0;
+    gfx.setTextSize(2);
+    gfx.getTextBounds(qrLabel, 0, 0, &x1, &y1, &tw, &th);
+    gfx.setCursor((w - static_cast<int16_t>(tw)) / 2, y);
+    gfx.print(qrLabel);
+    y += 28;
+  }
+
   if (statusLine != nullptr && statusLine[0] != '\0') {
-    y += 8;
-    gfx.fillRect(16, y, w - 32, 44, kColorBlack);
+    const int16_t bannerY = h - 122;
+    gfx.fillRect(16, bannerY, w - 32, 40, kColorBlack);
     gfx.setTextColor(kColorWhite);
     gfx.setTextSize(2);
-    gfx.setCursor(26, y + 14);
+    gfx.setCursor(26, bannerY + 12);
     gfx.print(statusLine);
     gfx.setTextColor(kColorBlack);
   }
@@ -235,26 +340,27 @@ void drawConnectScreen(BoardHal& board,
   gfx.drawFastHLine(16, h - 72, w - 32, kColorBlack);
   gfx.setTextSize(2);
   gfx.setCursor(16, h - 58);
-  gfx.print("OK / Hold UP: exit & stop Wi-Fi");
+  gfx.print(isApMode ? "UP/DN: toggle Wi-Fi / URL QR" : "http://pocket-buddy.local");
   gfx.setCursor(16, h - 32);
-  gfx.print("Apps rescan automatically");
+  gfx.print("OK / Hold UP: exit & stop Wi-Fi");
 }
 
 }  // namespace
 
 void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& registry) {
-  // Ensure microSD is mounted so uploads can write directly to it.
   if (!board.isSdMounted()) {
     board.mountSd();
   }
 
-  bool   isApMode = true;
-  char   ssid[40] = {};
+  bool   isApMode  = true;
+  bool   showUrlQr = false;
+  char   ssid[40]  = {};
   String ipStr;
 
   // Try saved home Wi-Fi first if configured.
   if (settings.wifi_ssid[0] != '\0') {
-    drawConnectScreen(board, false, settings.wifi_ssid, nullptr, "connecting...", "Joining Wi-Fi...");
+    drawConnectScreen(board, false, true, settings.wifi_ssid, nullptr,
+                      "connecting...", "Joining Wi-Fi...");
     board.refresh(true);
 
     WiFi.mode(WIFI_STA);
@@ -265,7 +371,8 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     }
 
     if (WiFi.status() == WL_CONNECTED) {
-      isApMode = false;
+      isApMode  = false;
+      showUrlQr = true;
       std::strncpy(ssid, settings.wifi_ssid, sizeof(ssid) - 1);
       ipStr = WiFi.localIP().toString();
     } else {
@@ -288,17 +395,20 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
   Serial.printf("[wifi] Connect Mode active (%s) SSID=%s IP=%s\n",
                 isApMode ? "AP" : "STA", ssid, ipStr.c_str());
 
-  drawConnectScreen(board, isApMode, ssid, isApMode ? kApPassword : nullptr,
+  drawConnectScreen(board, isApMode, showUrlQr, ssid, isApMode ? kApPassword : nullptr,
                     ipStr.c_str(), "Server ready");
   board.refresh(true);
 
-  WebServer server(kHttpPort);
-  File      uploadFile;
-  bool      uploadOk      = false;
-  String    uploadPath;
-  size_t    uploadBytes   = 0;
-  bool      needsUiUpdate = false;
-  char      lastStatus[64] = {};
+  WebServer  server(kHttpPort);
+  File       uploadFile;
+  bool       uploadOk      = false;
+  String     uploadPath;
+  size_t     uploadBytes   = 0;
+  OtaUpdater otaUpdater;
+  bool       otaOk         = false;
+  bool       pendingReboot = false;
+  bool       needsUiUpdate = false;
+  char       lastStatus[64] = {};
 
   server.on("/", HTTP_GET, [&]() {
     server.send_P(200, "text/html", kIndexHtml);
@@ -307,16 +417,58 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
   server.on("/api/info", HTTP_GET, [&]() {
     JsonDocument doc;
     const BatteryInfo batt = board.readBattery();
-    doc["board"]           = board.boardName();
-    doc["arch"]            = board.chipArch();
-    doc["host_api"]        = PB_HOST_API_VERSION;
-    doc["sd_mounted"]      = board.isSdMounted();
-    doc["apps_count"]      = registry.count();
-    doc["battery_percent"] = batt.valid ? batt.percent : -1;
-    doc["ip"]              = ipStr;
+    doc["board"]            = board.boardName();
+    doc["arch"]             = board.chipArch();
+    doc["firmware_version"] = PB_FIRMWARE_VERSION;
+    doc["ota_slot"]         = OtaUpdater::runningSlotLabel();
+    doc["host_api"]         = PB_HOST_API_VERSION;
+    doc["sd_mounted"]       = board.isSdMounted();
+    doc["apps_count"]       = registry.count();
+    doc["battery_percent"]  = batt.valid ? batt.percent : -1;
+    doc["wifi_mode"]        = isApMode ? "ap" : "sta";
+    doc["ip"]               = ipStr;
     String out;
     serializeJson(doc, out);
     server.send(200, "application/json", out);
+  });
+
+  server.on("/api/settings", HTTP_GET, [&]() {
+    JsonDocument doc;
+    doc["font_size_preset"]  = settings.font_size_preset;
+    doc["sleep_timeout_sec"] = settings.sleep_timeout_sec;
+    doc["sleep_wallpaper"]   = static_cast<uint8_t>(settings.sleep_wallpaper);
+    doc["wifi_ssid"]         = settings.wifi_ssid;
+    doc["wifi_configured"]   = (settings.wifi_ssid[0] != '\0');
+    String out;
+    serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  server.on("/api/settings", HTTP_POST, [&]() {
+    JsonDocument doc;
+    if (deserializeJson(doc, server.arg("plain"))) {
+      server.send(400, "text/plain", "Invalid JSON");
+      return;
+    }
+    if (doc["font_size_preset"].is<int>()) {
+      const int v = doc["font_size_preset"].as<int>();
+      if (v >= 1 && v <= 3) settings.font_size_preset = static_cast<uint8_t>(v);
+    }
+    if (doc["sleep_timeout_sec"].is<int>()) {
+      const int v = doc["sleep_timeout_sec"].as<int>();
+      if (v == 0 || v == 60 || v == 180 || v == 300 || v == 600) {
+        settings.sleep_timeout_sec = static_cast<uint16_t>(v);
+      }
+    }
+    if (doc["sleep_wallpaper"].is<int>()) {
+      const int v = doc["sleep_wallpaper"].as<int>();
+      if (v >= 0 && v <= 2) settings.sleep_wallpaper = static_cast<SleepWallpaperStyle>(v);
+    }
+    SettingsStore::save(settings);
+    AppRuntime::syncSettings(settings);
+    std::snprintf(lastStatus, sizeof(lastStatus), "Settings saved");
+    needsUiUpdate = true;
+    server.send(200, "text/plain", "Settings saved!");
   });
 
   server.on("/api/apps", HTTP_GET, [&]() {
@@ -353,7 +505,6 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     }
   });
 
-  // Single-file .pba bundle installer: streams upload to /apps/.incoming.pba, validates & unpacks.
   static constexpr const char* kTempPbaPath = "/apps/.incoming.pba";
   server.on(
       "/api/apps", HTTP_POST,
@@ -464,6 +615,91 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
         }
       });
 
+  // --- Push OTA: stream firmware .bin directly to inactive OTA slot ---
+  server.on(
+      "/api/ota", HTTP_POST,
+      [&]() {
+        char err[96] = {};
+        if (otaOk && otaUpdater.finishPush(err, sizeof(err))) {
+          char msg[96];
+          std::snprintf(msg, sizeof(msg),
+                        "OTA flashed (%u bytes)! Rebooting into new slot...",
+                        static_cast<unsigned>(otaUpdater.bytesWritten()));
+          server.send(200, "text/plain", msg);
+          pendingReboot = true;
+        } else {
+          otaUpdater.abortPush();
+          const char* reason = err[0] ? err : (otaUpdater.lastError()[0] ? otaUpdater.lastError() : "OTA failed");
+          std::snprintf(lastStatus, sizeof(lastStatus), "OTA err: %.34s", reason);
+          needsUiUpdate = true;
+          server.send(400, "text/plain", reason);
+        }
+      },
+      [&]() {
+        HTTPUpload& up = server.upload();
+        if (up.status == UPLOAD_FILE_START) {
+          otaOk = otaUpdater.beginPush(0);
+        } else if (up.status == UPLOAD_FILE_WRITE) {
+          if (otaOk) {
+            otaOk = otaUpdater.writeChunk(up.buf, up.currentSize);
+          }
+        } else if (up.status == UPLOAD_FILE_ABORTED) {
+          otaOk = false;
+          otaUpdater.abortPush();
+        }
+      });
+
+  // --- Online Pull OTA: fetch firmware.json from pocket-buddy-hub (or custom URL) ---
+  server.on("/api/ota/pull", HTTP_POST, [&]() {
+    if (isApMode || WiFi.status() != WL_CONNECTED) {
+      server.send(400, "text/plain", "Online OTA requires Home Wi-Fi (save Wi-Fi below & reconnect).");
+      return;
+    }
+
+    const char* manifestUrl = PB_HUB_FIRMWARE_URL;
+    const char* directUrl   = nullptr;
+    const char* sha256      = nullptr;
+    bool        force       = false;
+
+    JsonDocument doc;
+    if (server.arg("plain").length() > 0 && !deserializeJson(doc, server.arg("plain"))) {
+      if (doc["manifest_url"].is<const char*>()) manifestUrl = doc["manifest_url"].as<const char*>();
+      if (doc["url"].is<const char*>())          directUrl   = doc["url"].as<const char*>();
+      if (doc["sha256"].is<const char*>())       sha256      = doc["sha256"].as<const char*>();
+      force = doc["force"] | false;
+    }
+
+    drawConnectScreen(board, isApMode, showUrlQr, ssid, nullptr,
+                      ipStr.c_str(), "Checking online OTA...");
+    board.refresh(false);
+
+    const OtaPullResult r = (directUrl != nullptr && directUrl[0] != '\0')
+        ? OtaUpdater::pullFromBinaryUrl(directUrl, sha256)
+        : OtaUpdater::pullFromManifest(board.boardName(), manifestUrl, force);
+
+    if (!r.ok) {
+      std::snprintf(lastStatus, sizeof(lastStatus), "OTA: %.36s", r.error);
+      needsUiUpdate = true;
+      server.send(400, "text/plain", r.error[0] ? r.error : "Online OTA failed");
+      return;
+    }
+
+    if (r.up_to_date) {
+      char msg[96];
+      std::snprintf(msg, sizeof(msg), "Already up to date (v%s).", PB_FIRMWARE_VERSION);
+      std::snprintf(lastStatus, sizeof(lastStatus), "FW v%s up to date", PB_FIRMWARE_VERSION);
+      needsUiUpdate = true;
+      server.send(200, "text/plain", msg);
+      return;
+    }
+
+    char msg[96];
+    std::snprintf(msg, sizeof(msg), "Downloaded v%s! Rebooting into new slot...",
+                  r.version[0] ? r.version : "new");
+    server.send(200, "text/plain", msg);
+    pendingReboot = true;
+  });
+
   server.on("/api/wifi", HTTP_POST, [&]() {
     JsonDocument doc;
     if (deserializeJson(doc, server.arg("plain"))) {
@@ -487,15 +723,28 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
   while (true) {
     server.handleClient();
 
+    if (pendingReboot) {
+      drawConnectScreen(board, isApMode, showUrlQr, ssid, isApMode ? kApPassword : nullptr,
+                        ipStr.c_str(), "OTA OK! Rebooting...");
+      board.refresh(true);
+      delay(600);
+      ESP.restart();
+    }
+
     if (needsUiUpdate) {
       needsUiUpdate = false;
-      drawConnectScreen(board, isApMode, ssid, isApMode ? kApPassword : nullptr,
+      drawConnectScreen(board, isApMode, showUrlQr, ssid, isApMode ? kApPassword : nullptr,
                         ipStr.c_str(), lastStatus);
       board.refresh(false);
     }
 
     const LogicalEvent ev = board.pollEvent();
-    if (ev == LogicalEvent::Confirm || ev == LogicalEvent::Back) {
+    if (isApMode && (ev == LogicalEvent::Up || ev == LogicalEvent::Down)) {
+      showUrlQr = !showUrlQr;
+      drawConnectScreen(board, isApMode, showUrlQr, ssid, kApPassword,
+                        ipStr.c_str(), lastStatus);
+      board.refresh(false);
+    } else if (ev == LogicalEvent::Confirm || ev == LogicalEvent::Back) {
       break;
     }
     delay(2);

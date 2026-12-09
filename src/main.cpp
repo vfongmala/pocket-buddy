@@ -7,9 +7,11 @@
 #include "os/AppRegistry.h"
 #include "os/AppRuntime.h"
 #include "os/ConnectMode.h"
+#include "os/OtaUpdater.h"
 #include "os/SleepScreen.h"
 #include "os/SystemSettings.h"
 #include "os/TtfFontEngine.h"
+#include "version.h"
 
 namespace {
 
@@ -279,6 +281,9 @@ void drawDeviceInfo(BoardHal& board) {
     y += step;
   };
 
+  std::snprintf(buf, sizeof(buf), "FW:      %s (%s)",
+                PB_FIRMWARE_VERSION, OtaUpdater::runningSlotLabel());
+  line(buf);
   std::snprintf(buf, sizeof(buf), "Board:   %s", board.boardName());
   line(buf);
   std::snprintf(buf, sizeof(buf), "Arch:    %s  HostApi: v%u",
@@ -477,7 +482,11 @@ void setup() {
   }
 
   Serial.println();
-  Serial.println("=== pocket-buddy Base OS (Phase 1B) ===");
+  Serial.printf("=== pocket-buddy Base OS v%s (%s) ===\n",
+                PB_FIRMWARE_VERSION, OtaUpdater::runningSlotLabel());
+
+  // Hardware & display are up; commit any pending OTA image so bootloader won't roll back.
+  OtaUpdater::markBootValidIfPending();
 
   SettingsStore::load(g_settings);
   const bool hadCrashLoop = BootGuard::checkCrashLoop();
