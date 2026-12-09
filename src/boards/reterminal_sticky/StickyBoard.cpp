@@ -1,0 +1,382 @@
+#include "StickyBoard.h"
+
+#include <Arduino.h>
+#include <SD.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <cstring>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
+
+#include "pins.h"
+
+namespace pocketbuddy {
+
+namespace {
+
+constexpr uint8_t kBq27220VoltageReg = 0x08;  // mV (u16 LE)
+constexpr uint8_t kBq27220CurrentReg = 0x0C;  // mA (i16 LE)
+constexpr uint8_t kBq27220SocReg     = 0x2C;  // %  (u16 LE)
+
+void releaseGpioHold(int8_t pin) {
+  if (pin >= 0) {
+    gpio_hold_dis(static_cast<gpio_num_t>(pin));
+  }
+}
+
+}  // namespace
+
+StickyBoard::StickyBoard()
+    : display_(GxEPD2_397_GDEM0397T81(StickyPins::EPD_CS,
+                                      StickyPins::EPD_DC,
+                                      StickyPins::EPD_RST,
+                                      StickyPins::EPD_BUSY)) {
+  btn_ok_.pin   = StickyPins::BTN_OK_PWR;
+  btn_up_.pin   = StickyPins::BTN_UP;
+  btn_down_.pin = StickyPins::BTN_DOWN;
+}
+
+uint32_t StickyBoard::capabilities() const {
+  return CAP_SD | CAP_TOUCH | CAP_TEMP_HUMIDITY | CAP_IMU | CAP_BUZZER | CAP_MIC | CAP_WIFI;
+}
+
+uint16_t StickyBoard::screenWidth() const {
+  return static_cast<uint16_t>(display_.width());
+}
+
+uint16_t StickyBoard::screenHeight() const {
+  return static_cast<uint16_t>(display_.height());
+}
+
+void StickyBoard::deselectAllSpi() {
+  digitalWrite(StickyPins::EPD_CS, HIGH);
+  digitalWrite(StickyPins::SD_CS, HIGH);
+}
+
+bool StickyBoard::init() {
+  // 1. Latch battery power & charger first thing on boot.
+  holdPowerRails();
+
+  // Record wake reason before sleep state is modified.
+  switch (esp_sleep_get_wakeup_cause()) {
+    case ESP_SLEEP_WAKEUP_EXT0:
+    case ESP_SLEEP_WAKEUP_EXT1:
+    case ESP_SLEEP_WAKEUP_GPIO:
+      wake_reason_ = WakeReason::ButtonWake;
+      break;
+    case ESP_SLEEP_WAKEUP_TIMER:
+      wake_reason_ = WakeReason::TimerWake;
+      break;
+    default:
+      wake_reason_ = WakeReason::ColdBoot;
+      break;
+  }
+
+  // Release any sleep holds on peripheral power/CS pins.
+  releaseGpioHold(StickyPins::EPD_PWR_EN);
+  releaseGpioHold(StickyPins::SD_PWR_EN);
+  releaseGpioHold(StickyPins::EPD_CS);
+  releaseGpioHold(StickyPins::SD_CS);
+
+  // 2. Buttons & charge status inputs (active-LOW with 10K external pull-ups).
+  pinMode(StickyPins::BTN_OK_PWR, INPUT_PULLUP);
+  pinMode(StickyPins::BTN_UP, INPUT_PULLUP);
+  pinMode(StickyPins::BTN_DOWN, INPUT_PULLUP);
+  pinMode(StickyPins::CHG_STATUS, INPUT_PULLUP);
+
+  // 3. Configure shared SPI chip selects HIGH before starting SPI.
+  pinMode(StickyPins::EPD_CS, OUTPUT);
+  pinMode(StickyPins::SD_CS, OUTPUT);
+  deselectAllSpi();
+
+  // Power on EPD rail and keep SD rail off until mountSd() is called.
+  pinMode(StickyPins::EPD_PWR_EN, OUTPUT);
+  digitalWrite(StickyPins::EPD_PWR_EN, HIGH);
+  pinMode(StickyPins::SD_PWR_EN, OUTPUT);
+  digitalWrite(StickyPins::SD_PWR_EN, LOW);
+  delay(20);
+
+  SPI.begin(StickyPins::SPI_SCK, StickyPins::SPI_MISO, StickyPins::SPI_MOSI);
+
+  // 4. Initialise SSD1677 display at conservative 10 MHz for shared SPI safety.
+  display_.epd2.selectSPI(SPI, SPISettings(kSpiClockHz, MSBFIRST, SPI_MODE0));
+  display_.init(0, wake_reason_ == WakeReason::ColdBoot, 10, false);
+  // Portrait (480x800) for book-reading orientation (verified on hardware).
+  display_.setRotation(3);
+  display_.setTextColor(GxEPD_BLACK);
+  display_.setFullWindow();
+  clearBuffer();
+
+  // 5. Initialise sensor I2C bus (Wire1: BQ27220, PCF8563, SHT40, LSM6DS3TR-C).
+  i2c_sensors_ready_ = Wire1.begin(StickyPins::SENSOR_SDA, StickyPins::SENSOR_SCL, 400000);
+
+  return true;
+}
+
+void StickyBoard::clearBuffer() {
+  display_.fillScreen(GxEPD_WHITE);
+}
+
+void StickyBoard::refresh(bool forceFull) {
+  // Guarantee microSD is deselected before driving the panel over shared SPI.
+  digitalWrite(StickyPins::SD_CS, HIGH);
+
+  const bool doFull = !has_done_full_refresh_ || forceFull || (partial_count_ >= kMaxPartialBeforeFull);
+  if (doFull) {
+    display_.display(false);  // Full waveform clear (DC-balanced)
+    has_done_full_refresh_ = true;
+    partial_count_ = 0;
+  } else {
+    display_.display(true);   // Partial update (built-in waveform)
+    ++partial_count_;
+  }
+}
+
+bool StickyBoard::anyButtonPressed() const {
+  return digitalRead(StickyPins::BTN_OK_PWR) == LOW ||
+         digitalRead(StickyPins::BTN_UP) == LOW ||
+         digitalRead(StickyPins::BTN_DOWN) == LOW;
+}
+
+LogicalEvent StickyBoard::pollEvent() {
+  const uint32_t now = millis();
+
+  auto updateTracker = [now](ButtonTracker& btn) -> void {
+    const bool raw = (digitalRead(btn.pin) == LOW);
+    if (raw != btn.raw_pressed) {
+      btn.raw_pressed = raw;
+      btn.last_change_ms = now;
+    }
+  };
+
+  updateTracker(btn_ok_);
+  updateTracker(btn_up_);
+  updateTracker(btn_down_);
+
+  // --- OK / Power button (short: Confirm, 1.2s release: PowerSleep, 3s hold: PowerOff) ---
+  if ((now - btn_ok_.last_change_ms) >= kDebounceMs) {
+    if (btn_ok_.raw_pressed && !btn_ok_.stable_pressed) {
+      btn_ok_.stable_pressed = true;
+      btn_ok_.press_start_ms = now;
+      btn_ok_.long_fired = false;
+    } else if (btn_ok_.stable_pressed && btn_ok_.raw_pressed) {
+      if (!btn_ok_.long_fired && (now - btn_ok_.press_start_ms) >= kPowerOffHoldMs) {
+        btn_ok_.long_fired = true;
+        return LogicalEvent::PowerOff;
+      }
+    } else if (!btn_ok_.raw_pressed && btn_ok_.stable_pressed) {
+      const uint32_t held = now - btn_ok_.press_start_ms;
+      const bool alreadyFired = btn_ok_.long_fired;
+      btn_ok_.stable_pressed = false;
+      btn_ok_.long_fired = false;
+      if (!alreadyFired) {
+        return (held >= kSleepHoldMs) ? LogicalEvent::PowerSleep : LogicalEvent::Confirm;
+      }
+    }
+  }
+
+  // --- UP button (short: Up, 600ms hold: Back) ---
+  if ((now - btn_up_.last_change_ms) >= kDebounceMs) {
+    if (btn_up_.raw_pressed && !btn_up_.stable_pressed) {
+      btn_up_.stable_pressed = true;
+      btn_up_.press_start_ms = now;
+      btn_up_.long_fired = false;
+    } else if (btn_up_.stable_pressed && btn_up_.raw_pressed) {
+      if (!btn_up_.long_fired && (now - btn_up_.press_start_ms) >= kBackHoldMs) {
+        btn_up_.long_fired = true;
+        return LogicalEvent::Back;
+      }
+    } else if (!btn_up_.raw_pressed && btn_up_.stable_pressed) {
+      const bool alreadyFired = btn_up_.long_fired;
+      btn_up_.stable_pressed = false;
+      btn_up_.long_fired = false;
+      if (!alreadyFired) {
+        return LogicalEvent::Up;
+      }
+    }
+  }
+
+  // --- DOWN button (short: Down) ---
+  if ((now - btn_down_.last_change_ms) >= kDebounceMs) {
+    if (btn_down_.raw_pressed && !btn_down_.stable_pressed) {
+      btn_down_.stable_pressed = true;
+      btn_down_.press_start_ms = now;
+    } else if (!btn_down_.raw_pressed && btn_down_.stable_pressed) {
+      btn_down_.stable_pressed = false;
+      return LogicalEvent::Down;
+    }
+  }
+
+  return LogicalEvent::None;
+}
+
+bool StickyBoard::readBq27220Reg16(uint8_t reg, uint16_t& out) {
+  if (!i2c_sensors_ready_) {
+    return false;
+  }
+
+  Wire1.beginTransmission(StickyPins::ADDR_GAUGE);
+  Wire1.write(reg);
+  if (Wire1.endTransmission(false) != 0) {
+    return false;
+  }
+
+  if (Wire1.requestFrom(StickyPins::ADDR_GAUGE, static_cast<uint8_t>(2)) != 2) {
+    return false;
+  }
+
+  const uint8_t lo = Wire1.read();
+  const uint8_t hi = Wire1.read();
+  out = static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8);
+  delayMicroseconds(66);  // BQ27220 minimum bus-free time between transactions
+  return true;
+}
+
+BatteryInfo StickyBoard::readBattery() {
+  BatteryInfo info{};
+  info.charging = (digitalRead(StickyPins::CHG_STATUS) == LOW);
+
+  uint16_t mv  = 0;
+  uint16_t soc = 0;
+  uint16_t rawCurrent = 0;
+
+  const bool okV = readBq27220Reg16(kBq27220VoltageReg, mv);
+  const bool okS = readBq27220Reg16(kBq27220SocReg, soc);
+  const bool okI = readBq27220Reg16(kBq27220CurrentReg, rawCurrent);
+
+  if (okV && okS) {
+    info.voltage_mv = mv;
+    info.percent    = static_cast<int8_t>(soc > 100 ? 100 : soc);
+    info.current_ma = okI ? static_cast<int16_t>(rawCurrent) : 0;
+    info.valid      = true;
+  }
+  return info;
+}
+
+bool StickyBoard::mountSd() {
+  if (sd_mounted_) {
+    return true;
+  }
+
+  digitalWrite(StickyPins::EPD_CS, HIGH);
+  digitalWrite(StickyPins::SD_PWR_EN, HIGH);
+  delay(50);  // Allow card rail to stabilise
+
+  if (!SD.begin(StickyPins::SD_CS, SPI, kSpiClockHz)) {
+    digitalWrite(StickyPins::SD_CS, HIGH);
+    digitalWrite(StickyPins::SD_PWR_EN, LOW);
+    sd_mounted_ = false;
+    return false;
+  }
+
+  sd_mounted_ = true;
+  return true;
+}
+
+void StickyBoard::unmountSd() {
+  if (sd_mounted_) {
+    SD.end();
+    sd_mounted_ = false;
+  }
+  digitalWrite(StickyPins::SD_CS, HIGH);
+  digitalWrite(StickyPins::SD_PWR_EN, LOW);
+}
+
+size_t StickyBoard::listSdRoot(SdFileEntry* out, size_t maxEntries) {
+  if (!sd_mounted_ || out == nullptr || maxEntries == 0) {
+    return 0;
+  }
+
+  digitalWrite(StickyPins::EPD_CS, HIGH);
+  File root = SD.open("/");
+  if (!root || !root.isDirectory()) {
+    return 0;
+  }
+
+  size_t count = 0;
+  while (count < maxEntries) {
+    File entry = root.openNextFile();
+    if (!entry) {
+      break;
+    }
+
+    const char* name = entry.name();
+    if (name != nullptr && name[0] != '.') {
+      std::strncpy(out[count].name, name, sizeof(out[count].name) - 1);
+      out[count].name[sizeof(out[count].name) - 1] = '\0';
+      out[count].size_bytes = static_cast<uint32_t>(entry.size());
+      out[count].is_dir     = entry.isDirectory();
+      ++count;
+    }
+    entry.close();
+  }
+  root.close();
+  digitalWrite(StickyPins::SD_CS, HIGH);
+  return count;
+}
+
+void StickyBoard::enterLightSleep(uint32_t maxMs) {
+  // Do not sleep while a button is physically held down (avoid immediate wake loop).
+  if (anyButtonPressed()) {
+    delay(10);
+    return;
+  }
+
+  gpio_wakeup_enable(static_cast<gpio_num_t>(StickyPins::BTN_OK_PWR), GPIO_INTR_LOW_LEVEL);
+  gpio_wakeup_enable(static_cast<gpio_num_t>(StickyPins::BTN_UP), GPIO_INTR_LOW_LEVEL);
+  gpio_wakeup_enable(static_cast<gpio_num_t>(StickyPins::BTN_DOWN), GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(maxMs) * 1000ULL);
+
+  esp_light_sleep_start();
+
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+}
+
+void StickyBoard::enterDeepSleep() {
+  // Wait for power button release so EXT0 doesn't immediately re-wake.
+  while (digitalRead(StickyPins::BTN_OK_PWR) == LOW) {
+    delay(10);
+  }
+
+  unmountSd();
+  display_.hibernate();
+  digitalWrite(StickyPins::EPD_PWR_EN, LOW);
+
+  // Keep battery power rails latched and charger enabled during deep sleep.
+  gpio_hold_en(static_cast<gpio_num_t>(StickyPins::PWR_HOLD));
+  gpio_hold_en(static_cast<gpio_num_t>(StickyPins::PWR_LOCK));
+  gpio_hold_en(static_cast<gpio_num_t>(StickyPins::CHG_ENABLE));
+  gpio_deep_sleep_hold_en();
+
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(StickyPins::BTN_OK_PWR), 0);
+  esp_deep_sleep_start();
+}
+
+void StickyBoard::powerOff() {
+  unmountSd();
+  display_.hibernate();
+  digitalWrite(StickyPins::EPD_PWR_EN, LOW);
+
+  gpio_deep_sleep_hold_dis();
+  releaseGpioHold(StickyPins::PWR_HOLD);
+  releaseGpioHold(StickyPins::PWR_LOCK);
+  digitalWrite(StickyPins::PWR_HOLD, LOW);
+  digitalWrite(StickyPins::PWR_LOCK, LOW);
+  delay(200);
+
+  // If USB power is still attached, fall back to deep sleep waiting on OK/PWR.
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(StickyPins::BTN_OK_PWR), 0);
+  esp_deep_sleep_start();
+}
+
+#if defined(POCKET_BUDDY_BOARD_STICKY)
+BoardHal& getBoard() {
+  static StickyBoard instance;
+  return instance;
+}
+#endif
+
+}  // namespace pocketbuddy

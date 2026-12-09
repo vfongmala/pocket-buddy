@@ -35,18 +35,18 @@ Aligned with the full ecosystem spec in [pocket-buddy-spec.md](../../../docs/poc
 
 ### Phase 0: Toolchain & Bring-up Skeleton
 - [x] `platformio.ini` (`pioarduino` + Arduino framework) + `pins.h` + `holdPowerRails()`
-- [ ] Build, flash, and verify USB serial heartbeat + PSRAM/flash report on Sticky
+- [x] Build, flash, and verify USB serial heartbeat + PSRAM/flash report on Sticky
 
 ### Phase 1A: Hardware Bring-up (`BoardHal` for reTerminal Sticky)
-- [ ] Define internal `BoardHal` interface + `boards/reterminal_sticky/` implementation
-- [ ] Display (`GxEPD2` SSD1677): safe SPI bus init (SD CS deselected), full refresh, safe partial refresh (built-in waveforms only, forced full clear every ~10 partials)
-- [ ] Input: debounced 3 physical buttons (`BTN_OK_PWR`, `BTN_UP`, `BTN_DOWN`) mapped to logical events (`UP`, `DOWN`, `CONFIRM`, `BACK`, `LONG_PRESS`)
-- [ ] Battery: read `BQ27220` fuel gauge over `Wire1` (SDA=1, SCL=0) for % and voltage
-- [ ] Storage: mount FAT32/MBR microSD sharing SPI bus with EPD (clean CS arbitration)
-- [ ] Power: light sleep between interactions, deep sleep on timeout/power button, software power-off via `PWR_HOLD`/`PWR_LOCK`
+- [x] Define internal `BoardHal` interface + `boards/reterminal_sticky/` implementation
+- [x] Display (`GxEPD2` SSD1677): safe SPI bus init (SD CS deselected), full refresh, safe partial refresh (built-in waveforms only, forced full clear every ~10 partials)
+- [x] Input: debounced 3 physical buttons (`BTN_OK_PWR`, `BTN_UP`, `BTN_DOWN`) mapped to logical events (`UP`, `DOWN`, `CONFIRM`, `BACK`, `LONG_PRESS`)
+- [x] Battery: read `BQ27220` fuel gauge over `Wire1` (SDA=1, SCL=0) for % and voltage
+- [x] Storage: mount FAT32/MBR microSD sharing SPI bus with EPD (clean CS arbitration)
+- [x] Power: light sleep between interactions, deep sleep on timeout/power button, software power-off via `PWR_HOLD`/`PWR_LOCK`
 
 ### Phase 1B: Base OS + Dynamic ELF Loader
-- [ ] Internal flash partition table (`nvs`, `otadata`, `ota_0`, `ota_1`, `littlefs`)
+- [x] Internal flash partition table (`nvs`, `otadata`, `ota_0`, `ota_1`, `spiffs`/LittleFS)
 - [ ] Base OS Settings in NVS (screen timeout, font size, sleep wallpaper choice) + built-in bitmap fallback font in flash (boots cleanly with no SD card)
 - [ ] Minimal Launcher scanning `/apps/<app-id>/manifest.json` on microSD (with clean empty state when 0 apps installed)
 - [ ] Define `HostApi` Core v1 C header (`include/host_api.h`: metadata/capabilities, display & text, logical input, scoped SD/config I/O, PSRAM allocator, battery/sleep hook, SHT40 sensor)
