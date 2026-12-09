@@ -7,6 +7,7 @@
 #include <cstring>
 #include <driver/gpio.h>
 #include <esp_sleep.h>
+#include <esp_timer.h>
 
 #include "pins.h"
 
@@ -33,6 +34,37 @@ uint8_t sht40Crc8(uint8_t b0, uint8_t b1) {
 void releaseGpioHold(int8_t pin) {
   if (pin >= 0) {
     gpio_hold_dis(static_cast<gpio_num_t>(pin));
+  }
+}
+
+struct ButtonIsrCtx {
+  volatile bool*     latched;
+  volatile uint32_t* last_us;
+};
+
+ButtonIsrCtx g_ok_isr_ctx{};
+ButtonIsrCtx g_up_isr_ctx{};
+ButtonIsrCtx g_down_isr_ctx{};
+
+void IRAM_ATTR onButtonFalling(void* arg) {
+  auto* ctx = static_cast<ButtonIsrCtx*>(arg);
+  const uint32_t nowUs = static_cast<uint32_t>(esp_timer_get_time());
+  // 40 ms ISR lockout filters switch contact bounce without dropping fast clicks.
+  if (!(*ctx->latched) && (nowUs - *ctx->last_us) >= 40000u) {
+    *ctx->latched = true;
+    *ctx->last_us = nowUs;
+  }
+}
+
+const char* eventName(LogicalEvent ev) {
+  switch (ev) {
+    case LogicalEvent::Up:         return "UP";
+    case LogicalEvent::Down:       return "DOWN";
+    case LogicalEvent::Confirm:    return "CONFIRM";
+    case LogicalEvent::Back:       return "BACK";
+    case LogicalEvent::PowerSleep: return "SLEEP";
+    case LogicalEvent::PowerOff:   return "POWER_OFF";
+    default:                       return "NONE";
   }
 }
 
@@ -96,6 +128,7 @@ bool StickyBoard::init() {
   pinMode(StickyPins::BTN_UP, INPUT_PULLUP);
   pinMode(StickyPins::BTN_DOWN, INPUT_PULLUP);
   pinMode(StickyPins::CHG_STATUS, INPUT_PULLUP);
+  attachButtonInterrupts();
 
   // 3. Configure shared SPI chip selects HIGH before starting SPI.
   pinMode(StickyPins::EPD_CS, OUTPUT);
@@ -141,78 +174,110 @@ void StickyBoard::refresh(bool forceFull) {
   }
 }
 
+void StickyBoard::attachButtonInterrupts() {
+  g_ok_isr_ctx   = {&btn_ok_.isr_latched,   &btn_ok_.isr_last_us};
+  g_up_isr_ctx   = {&btn_up_.isr_latched,   &btn_up_.isr_last_us};
+  g_down_isr_ctx = {&btn_down_.isr_latched, &btn_down_.isr_last_us};
+
+  attachInterruptArg(digitalPinToInterrupt(StickyPins::BTN_OK_PWR), onButtonFalling, &g_ok_isr_ctx, FALLING);
+  attachInterruptArg(digitalPinToInterrupt(StickyPins::BTN_UP),     onButtonFalling, &g_up_isr_ctx, FALLING);
+  attachInterruptArg(digitalPinToInterrupt(StickyPins::BTN_DOWN),   onButtonFalling, &g_down_isr_ctx, FALLING);
+}
+
 bool StickyBoard::anyButtonPressed() const {
   return digitalRead(StickyPins::BTN_OK_PWR) == LOW ||
          digitalRead(StickyPins::BTN_UP) == LOW ||
          digitalRead(StickyPins::BTN_DOWN) == LOW;
 }
 
+bool StickyBoard::anyButtonLatched() const {
+  return btn_ok_.isr_latched || btn_up_.isr_latched || btn_down_.isr_latched ||
+         btn_ok_.stable_pressed || btn_up_.stable_pressed || btn_down_.stable_pressed;
+}
+
 LogicalEvent StickyBoard::pollEvent() {
   const uint32_t now = millis();
 
-  auto updateTracker = [now](ButtonTracker& btn) -> void {
-    const bool raw = (digitalRead(btn.pin) == LOW);
-    if (raw != btn.raw_pressed) {
-      btn.raw_pressed = raw;
-      btn.last_change_ms = now;
+  auto latchPress = [now](ButtonTracker& btn) {
+    if (!btn.stable_pressed) {
+      const bool latched = btn.isr_latched;
+      if (latched || digitalRead(btn.pin) == LOW) {
+        btn.isr_latched      = false;
+        btn.stable_pressed   = true;
+        btn.long_fired       = false;
+        btn.press_start_ms   = now;
+        btn.release_start_ms = 0;
+      }
     }
   };
 
-  updateTracker(btn_ok_);
-  updateTracker(btn_up_);
-  updateTracker(btn_down_);
+  latchPress(btn_ok_);
+  latchPress(btn_up_);
+  latchPress(btn_down_);
+
+  auto emit = [](LogicalEvent ev) -> LogicalEvent {
+    if (ev != LogicalEvent::None) {
+      Serial.printf("[btn] %s\n", eventName(ev));
+    }
+    return ev;
+  };
 
   // --- OK / Power button (short: Confirm, 1.2s release: PowerSleep, 3s hold: PowerOff) ---
-  if ((now - btn_ok_.last_change_ms) >= kDebounceMs) {
-    if (btn_ok_.raw_pressed && !btn_ok_.stable_pressed) {
-      btn_ok_.stable_pressed = true;
-      btn_ok_.press_start_ms = now;
-      btn_ok_.long_fired = false;
-    } else if (btn_ok_.stable_pressed && btn_ok_.raw_pressed) {
+  if (btn_ok_.stable_pressed) {
+    if (digitalRead(btn_ok_.pin) == LOW) {
+      btn_ok_.release_start_ms = 0;
       if (!btn_ok_.long_fired && (now - btn_ok_.press_start_ms) >= kPowerOffHoldMs) {
         btn_ok_.long_fired = true;
-        return LogicalEvent::PowerOff;
+        return emit(LogicalEvent::PowerOff);
       }
-    } else if (!btn_ok_.raw_pressed && btn_ok_.stable_pressed) {
-      const uint32_t held = now - btn_ok_.press_start_ms;
-      const bool alreadyFired = btn_ok_.long_fired;
-      btn_ok_.stable_pressed = false;
-      btn_ok_.long_fired = false;
-      if (!alreadyFired) {
-        return (held >= kSleepHoldMs) ? LogicalEvent::PowerSleep : LogicalEvent::Confirm;
+    } else {
+      if (btn_ok_.release_start_ms == 0) {
+        btn_ok_.release_start_ms = now;
+      } else if ((now - btn_ok_.release_start_ms) >= kReleaseDebounceMs) {
+        const uint32_t held = now - btn_ok_.press_start_ms;
+        const bool alreadyFired = btn_ok_.long_fired;
+        btn_ok_.stable_pressed = false;
+        btn_ok_.long_fired     = false;
+        if (!alreadyFired) {
+          return emit((held >= kSleepHoldMs) ? LogicalEvent::PowerSleep : LogicalEvent::Confirm);
+        }
       }
     }
   }
 
   // --- UP button (short: Up, 600ms hold: Back) ---
-  if ((now - btn_up_.last_change_ms) >= kDebounceMs) {
-    if (btn_up_.raw_pressed && !btn_up_.stable_pressed) {
-      btn_up_.stable_pressed = true;
-      btn_up_.press_start_ms = now;
-      btn_up_.long_fired = false;
-    } else if (btn_up_.stable_pressed && btn_up_.raw_pressed) {
+  if (btn_up_.stable_pressed) {
+    if (digitalRead(btn_up_.pin) == LOW) {
+      btn_up_.release_start_ms = 0;
       if (!btn_up_.long_fired && (now - btn_up_.press_start_ms) >= kBackHoldMs) {
         btn_up_.long_fired = true;
-        return LogicalEvent::Back;
+        return emit(LogicalEvent::Back);
       }
-    } else if (!btn_up_.raw_pressed && btn_up_.stable_pressed) {
-      const bool alreadyFired = btn_up_.long_fired;
-      btn_up_.stable_pressed = false;
-      btn_up_.long_fired = false;
-      if (!alreadyFired) {
-        return LogicalEvent::Up;
+    } else {
+      if (btn_up_.release_start_ms == 0) {
+        btn_up_.release_start_ms = now;
+      } else if ((now - btn_up_.release_start_ms) >= kReleaseDebounceMs) {
+        const bool alreadyFired = btn_up_.long_fired;
+        btn_up_.stable_pressed = false;
+        btn_up_.long_fired     = false;
+        if (!alreadyFired) {
+          return emit(LogicalEvent::Up);
+        }
       }
     }
   }
 
   // --- DOWN button (short: Down) ---
-  if ((now - btn_down_.last_change_ms) >= kDebounceMs) {
-    if (btn_down_.raw_pressed && !btn_down_.stable_pressed) {
-      btn_down_.stable_pressed = true;
-      btn_down_.press_start_ms = now;
-    } else if (!btn_down_.raw_pressed && btn_down_.stable_pressed) {
-      btn_down_.stable_pressed = false;
-      return LogicalEvent::Down;
+  if (btn_down_.stable_pressed) {
+    if (digitalRead(btn_down_.pin) == LOW) {
+      btn_down_.release_start_ms = 0;
+    } else {
+      if (btn_down_.release_start_ms == 0) {
+        btn_down_.release_start_ms = now;
+      } else if ((now - btn_down_.release_start_ms) >= kReleaseDebounceMs) {
+        btn_down_.stable_pressed = false;
+        return emit(LogicalEvent::Down);
+      }
     }
   }
 
@@ -368,8 +433,8 @@ size_t StickyBoard::listSdRoot(SdFileEntry* out, size_t maxEntries) {
 }
 
 void StickyBoard::enterLightSleep(uint32_t maxMs) {
-  // Do not sleep while a button is physically held down (avoid immediate wake loop).
-  if (anyButtonPressed()) {
+  // Do not sleep while a button is physically held or an interrupt click is pending.
+  if (anyButtonPressed() || anyButtonLatched()) {
     delay(10);
     return;
   }
@@ -383,6 +448,8 @@ void StickyBoard::enterLightSleep(uint32_t maxMs) {
   esp_light_sleep_start();
 
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  // Restore falling-edge ISRs after light-sleep GPIO_INTR_LOW_LEVEL override.
+  attachButtonInterrupts();
 }
 
 void StickyBoard::enterDeepSleep() {

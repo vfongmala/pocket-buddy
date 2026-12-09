@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <esp_heap_caps.h>
+#include <esp_sleep.h>
 
 #include "ImageRenderer.h"
 #include "SleepScreen.h"
@@ -170,6 +171,7 @@ PbEvent api_wait_event(uint32_t timeout_ms) {
   BootGuard::markAppHealthy();
 
   const uint32_t start = millis();
+  uint32_t activeUntil = start + 1500u;
   while (true) {
     const PbEvent ev = api_poll_event();
     if (ev != PB_EVENT_NONE) {
@@ -184,18 +186,23 @@ PbEvent api_wait_event(uint32_t timeout_ms) {
       }
     }
 
-    const uint32_t elapsed = millis() - start;
+    const uint32_t now = millis();
+    const uint32_t elapsed = now - start;
     if (timeout_ms > 0 && elapsed >= timeout_ms) {
       return PB_EVENT_NONE;
     }
 
-    // Stay responsive for 1.5s after activity, then light-sleep between polls.
-    if ((millis() - g_app_idle_ms) >= 1500) {
+    // Stay in fast 10ms active polling right after entering wait_event or waking on GPIO.
+    if (static_cast<int32_t>(now - activeUntil) >= 0) {
       uint32_t sleepSlice = 500;
       if (timeout_ms > 0 && (timeout_ms - elapsed) < sleepSlice) {
         sleepSlice = timeout_ms - elapsed;
       }
       g_board->enterLightSleep(sleepSlice);
+      if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+        g_app_idle_ms = millis();
+        activeUntil   = g_app_idle_ms + 1500u;
+      }
     } else {
       delay(10);
     }

@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <cstdio>
 #include <cstring>
+#include <esp_sleep.h>
 
 #include "board_hal.h"
 #include "host_api.h"
@@ -519,8 +520,8 @@ void setup() {
 
   g_screen       = OsScreen::Launcher;
   g_selected_idx = 0;
-  g_last_act_ms  = millis();
   renderCurrentScreen(board, true);
+  g_last_act_ms  = millis();
 }
 
 void loop() {
@@ -528,8 +529,9 @@ void loop() {
   const LogicalEvent ev = board.pollEvent();
 
   if (ev != LogicalEvent::None) {
-    g_last_act_ms = millis();
     handleEvent(board, ev);
+    // Start active polling window AFTER screen refresh completes.
+    g_last_act_ms = millis();
     return;
   }
 
@@ -544,6 +546,10 @@ void loop() {
 
   if ((millis() - g_last_act_ms) >= kActivePollWindowMs) {
     board.enterLightSleep(500);
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+      // Stay in fast active polling so debounce captures the full press + release.
+      g_last_act_ms = millis();
+    }
   } else {
     delay(10);
   }
