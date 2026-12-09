@@ -206,6 +206,22 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     <input type="password" id="pass" placeholder="Wi-Fi password">
     <button onclick="saveWifi()">Save Wi-Fi Credentials</button>
   </div>
+  <div class="card">
+    <h2>E-Reader Sync (BookOrbit / OPDS / KOSync)</h2>
+    <label>OPDS Catalog URL</label>
+    <input type="text" id="opdsUrl" placeholder="http://192.168.1.x:3000/api/v1/opds">
+    <label>OPDS Username</label>
+    <input type="text" id="opdsUser" placeholder="OPDS username">
+    <label>OPDS Password</label>
+    <input type="password" id="opdsPass" placeholder="OPDS password">
+    <label>KOSync Base URL</label>
+    <input type="text" id="koUrl" placeholder="http://192.168.1.x:3000/api/v1/koreader">
+    <label>KOSync Username</label>
+    <input type="text" id="koUser" placeholder="KOSync username">
+    <label>KOSync Password</label>
+    <input type="password" id="koPass" placeholder="KOSync password">
+    <button onclick="saveReaderSync()">Save Sync Settings</button>
+  </div>
 </section>
 
 <section id="tab-system" class="panel">
@@ -271,6 +287,14 @@ async function refresh() {
   document.getElementById('setTimeout').value = String(st.sleep_timeout_sec);
   document.getElementById('setWallpaper').value = String(st.sleep_wallpaper);
   if (st.wifi_ssid) document.getElementById('ssid').value = st.wifi_ssid;
+
+  try {
+    const sy = await (await fetch('/api/reader-sync')).json();
+    if (sy.opds_url) document.getElementById('opdsUrl').value = sy.opds_url;
+    if (sy.opds_user) document.getElementById('opdsUser').value = sy.opds_user;
+    if (sy.kosync_url) document.getElementById('koUrl').value = sy.kosync_url;
+    if (sy.kosync_user) document.getElementById('koUser').value = sy.kosync_user;
+  } catch (_) {}
 }
 
 function joinPath(dir, name) {
@@ -460,6 +484,25 @@ async function saveWifi() {
     body: JSON.stringify({ ssid, pass })
   });
   log(await res.text());
+}
+
+async function saveReaderSync() {
+  try {
+    const body = {
+      opds_url: document.getElementById('opdsUrl').value.trim(),
+      opds_user: document.getElementById('opdsUser').value.trim(),
+      opds_pass: document.getElementById('opdsPass').value,
+      kosync_url: document.getElementById('koUrl').value.trim(),
+      kosync_user: document.getElementById('koUser').value.trim(),
+      kosync_pass: document.getElementById('koPass').value
+    };
+    const res = await fetch('/api/reader-sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    log(await res.text());
+  } catch (e) { log('Sync Save Error: ' + e.message); }
 }
 
 async function pushOta() {
@@ -1168,6 +1211,88 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     std::snprintf(lastStatus, sizeof(lastStatus), "Saved Wi-Fi: %.28s", settings.wifi_ssid);
     needsUiUpdate = true;
     server.send(200, "text/plain", "Saved! Re-enter Connect Mode to join.");
+  });
+
+  // --- E-Reader Sync Config (/data/com.pocketbuddy.reader/sync.txt) ---
+  static constexpr const char* kReaderSyncPath = "/data/com.pocketbuddy.reader/sync.txt";
+
+  server.on("/api/reader-sync", HTTP_GET, [&]() {
+    JsonDocument doc;
+    doc["opds_url"]    = "";
+    doc["opds_user"]   = "";
+    doc["kosync_url"]  = "";
+    doc["kosync_user"] = "";
+    if (board.isSdMounted()) {
+      board.prepareSdSpi();
+      File f = SD.open(kReaderSyncPath, FILE_READ);
+      if (f) {
+        while (f.available()) {
+          String line = f.readStringUntil('\n');
+          line.trim();
+          const int eq = line.indexOf('=');
+          if (eq <= 0) continue;
+          const String k = line.substring(0, eq);
+          const String v = line.substring(eq + 1);
+          if (k == "opds_url")         doc["opds_url"]    = v;
+          else if (k == "opds_user")   doc["opds_user"]   = v;
+          else if (k == "kosync_url")  doc["kosync_url"]  = v;
+          else if (k == "kosync_user") doc["kosync_user"] = v;
+        }
+        f.close();
+      }
+    }
+    String out;
+    serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  server.on("/api/reader-sync", HTTP_POST, [&]() {
+    if (!board.isSdMounted()) {
+      server.send(503, "text/plain", "microSD not mounted");
+      return;
+    }
+    JsonDocument doc;
+    if (deserializeJson(doc, server.arg("plain"))) {
+      server.send(400, "text/plain", "Invalid JSON");
+      return;
+    }
+    // Preserve existing passwords if the browser left password fields blank.
+    String curOpdsPass, curKoPass;
+    board.prepareSdSpi();
+    if (File rf = SD.open(kReaderSyncPath, FILE_READ)) {
+      while (rf.available()) {
+        String line = rf.readStringUntil('\n');
+        line.trim();
+        if (line.startsWith("opds_pass="))   curOpdsPass = line.substring(10);
+        if (line.startsWith("kosync_pass=")) curKoPass   = line.substring(12);
+      }
+      rf.close();
+    }
+
+    const String opdsUrl  = doc["opds_url"]    | "";
+    const String opdsUser = doc["opds_user"]   | "";
+    const String opdsPass = (doc["opds_pass"].is<const char*>() && std::strlen(doc["opds_pass"].as<const char*>()) > 0)
+        ? String(doc["opds_pass"].as<const char*>()) : curOpdsPass;
+    const String koUrl    = doc["kosync_url"]  | "";
+    const String koUser   = doc["kosync_user"] | "";
+    const String koPass   = (doc["kosync_pass"].is<const char*>() && std::strlen(doc["kosync_pass"].as<const char*>()) > 0)
+        ? String(doc["kosync_pass"].as<const char*>()) : curKoPass;
+
+    ensureParentDirs(board, kReaderSyncPath);
+    board.prepareSdSpi();
+    if (SD.exists(kReaderSyncPath)) SD.remove(kReaderSyncPath);
+    File wf = SD.open(kReaderSyncPath, FILE_WRITE);
+    if (!wf) {
+      server.send(500, "text/plain", "Failed to save sync.txt");
+      return;
+    }
+    wf.printf("opds_url=%s\nopds_user=%s\nopds_pass=%s\nkosync_url=%s\nkosync_user=%s\nkosync_pass=%s\n",
+              opdsUrl.c_str(), opdsUser.c_str(), opdsPass.c_str(),
+              koUrl.c_str(), koUser.c_str(), koPass.c_str());
+    wf.close();
+    std::snprintf(lastStatus, sizeof(lastStatus), "Saved E-Reader sync");
+    needsUiUpdate = true;
+    server.send(200, "text/plain", "E-Reader Sync settings saved!");
   });
 
   server.begin();
