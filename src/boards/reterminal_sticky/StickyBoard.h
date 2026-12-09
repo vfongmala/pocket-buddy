@@ -40,23 +40,26 @@ class StickyBoard final : public BoardHal {
  private:
   static constexpr uint8_t  kMaxPartialBeforeFull = 10;
   static constexpr uint32_t kSpiClockHz           = 10000000;  // 10 MHz safe for shared EPD + SD bus
-  static constexpr uint32_t kDebounceMs           = 30;
+  static constexpr uint32_t kReleaseDebounceMs    = 15;
   static constexpr uint32_t kBackHoldMs           = 600;
   static constexpr uint32_t kSleepHoldMs          = 1200;
   static constexpr uint32_t kPowerOffHoldMs       = 3000;
 
   struct ButtonTracker {
-    int8_t   pin             = -1;
-    bool     raw_pressed     = false;
-    bool     stable_pressed  = false;
-    bool     long_fired      = false;
-    uint32_t last_change_ms  = 0;
-    uint32_t press_start_ms  = 0;
+    int8_t            pin              = -1;
+    volatile bool     isr_latched      = false;
+    volatile uint32_t isr_last_us      = 0;
+    bool              stable_pressed   = false;
+    bool              long_fired       = false;
+    uint32_t          press_start_ms   = 0;
+    uint32_t          release_start_ms = 0;
   };
 
   void deselectAllSpi();
+  void attachButtonInterrupts();
   bool readBq27220Reg16(uint8_t reg, uint16_t& out);
   bool anyButtonPressed() const;
+  bool anyButtonLatched() const;
 
   StickySsd1677 display_;
 
