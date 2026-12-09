@@ -17,6 +17,18 @@ namespace {
 constexpr uint8_t kBq27220VoltageReg = 0x08;  // mV (u16 LE)
 constexpr uint8_t kBq27220CurrentReg = 0x0C;  // mA (i16 LE)
 constexpr uint8_t kBq27220SocReg     = 0x2C;  // %  (u16 LE)
+constexpr uint8_t kSht40MeasureHigh  = 0xFD;  // High-precision temp/humidity
+
+uint8_t sht40Crc8(uint8_t b0, uint8_t b1) {
+  uint8_t crc = 0xFF;
+  for (uint8_t byte : {b0, b1}) {
+    crc ^= byte;
+    for (int bit = 0; bit < 8; ++bit) {
+      crc = (crc & 0x80) ? static_cast<uint8_t>((crc << 1) ^ 0x31) : static_cast<uint8_t>(crc << 1);
+    }
+  }
+  return crc;
+}
 
 void releaseGpioHold(int8_t pin) {
   if (pin >= 0) {
@@ -27,10 +39,11 @@ void releaseGpioHold(int8_t pin) {
 }  // namespace
 
 StickyBoard::StickyBoard()
-    : display_(GxEPD2_397_GDEM0397T81(StickyPins::EPD_CS,
-                                      StickyPins::EPD_DC,
-                                      StickyPins::EPD_RST,
-                                      StickyPins::EPD_BUSY)) {
+    : display_(SPI,
+               StickyPins::EPD_CS,
+               StickyPins::EPD_DC,
+               StickyPins::EPD_RST,
+               StickyPins::EPD_BUSY) {
   btn_ok_.pin   = StickyPins::BTN_OK_PWR;
   btn_up_.pin   = StickyPins::BTN_UP;
   btn_down_.pin = StickyPins::BTN_DOWN;
@@ -98,13 +111,9 @@ bool StickyBoard::init() {
 
   SPI.begin(StickyPins::SPI_SCK, StickyPins::SPI_MISO, StickyPins::SPI_MOSI);
 
-  // 4. Initialise SSD1677 display at conservative 10 MHz for shared SPI safety.
-  display_.epd2.selectSPI(SPI, SPISettings(kSpiClockHz, MSBFIRST, SPI_MODE0));
-  display_.init(0, wake_reason_ == WakeReason::ColdBoot, 10, false);
-  // Portrait (480x800) for book-reading orientation (verified on hardware).
-  display_.setRotation(3);
-  display_.setTextColor(GxEPD_BLACK);
-  display_.setFullWindow();
+  // 4. Initialise direct SSD1677 driver with Seeed Sticky vendor sequences.
+  display_.begin();
+  display_.setTextColor(kColorBlack);
   clearBuffer();
 
   // 5. Initialise sensor I2C bus (Wire1: BQ27220, PCF8563, SHT40, LSM6DS3TR-C).
@@ -114,7 +123,7 @@ bool StickyBoard::init() {
 }
 
 void StickyBoard::clearBuffer() {
-  display_.fillScreen(GxEPD_WHITE);
+  display_.clearBuffer(kColorWhite);
 }
 
 void StickyBoard::refresh(bool forceFull) {
@@ -123,11 +132,11 @@ void StickyBoard::refresh(bool forceFull) {
 
   const bool doFull = !has_done_full_refresh_ || forceFull || (partial_count_ >= kMaxPartialBeforeFull);
   if (doFull) {
-    display_.display(false);  // Full waveform clear (DC-balanced)
+    display_.refreshFull();
     has_done_full_refresh_ = true;
     partial_count_ = 0;
   } else {
-    display_.display(true);   // Partial update (built-in waveform)
+    display_.refreshFast();
     ++partial_count_;
   }
 }
@@ -251,6 +260,49 @@ BatteryInfo StickyBoard::readBattery() {
     info.valid      = true;
   }
   return info;
+}
+
+TempHumidityInfo StickyBoard::readTempHumidity() {
+  TempHumidityInfo info{};
+  if (!i2c_sensors_ready_) {
+    return info;
+  }
+
+  Wire1.beginTransmission(StickyPins::ADDR_SHT40);
+  Wire1.write(kSht40MeasureHigh);
+  if (Wire1.endTransmission() != 0) {
+    return info;
+  }
+
+  delay(10);  // SHT40 high-repeatability max measurement duration (~8.3 ms)
+
+  if (Wire1.requestFrom(StickyPins::ADDR_SHT40, static_cast<uint8_t>(6)) != 6) {
+    return info;
+  }
+
+  const uint8_t tHi  = Wire1.read();
+  const uint8_t tLo  = Wire1.read();
+  const uint8_t tCrc = Wire1.read();
+  const uint8_t hHi  = Wire1.read();
+  const uint8_t hLo  = Wire1.read();
+  const uint8_t hCrc = Wire1.read();
+
+  if (sht40Crc8(tHi, tLo) != tCrc || sht40Crc8(hHi, hLo) != hCrc) {
+    return info;
+  }
+
+  const uint16_t rawT = (static_cast<uint16_t>(tHi) << 8) | tLo;
+  const uint16_t rawH = (static_cast<uint16_t>(hHi) << 8) | hLo;
+  info.temperature_c  = -45.0f + 175.0f * (static_cast<float>(rawT) / 65535.0f);
+  info.humidity_rh    = -6.0f + 125.0f * (static_cast<float>(rawH) / 65535.0f);
+  if (info.humidity_rh < 0.0f)   info.humidity_rh = 0.0f;
+  if (info.humidity_rh > 100.0f) info.humidity_rh = 100.0f;
+  info.valid = true;
+  return info;
+}
+
+void StickyBoard::prepareSdSpi() {
+  digitalWrite(StickyPins::EPD_CS, HIGH);
 }
 
 bool StickyBoard::mountSd() {

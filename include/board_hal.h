@@ -68,6 +68,12 @@ struct BatteryInfo {
   bool     valid      = false;
 };
 
+struct TempHumidityInfo {
+  float temperature_c = 0.0f;
+  float humidity_rh   = 0.0f;
+  bool  valid         = false;
+};
+
 struct SdFileEntry {
   char     name[64]   = {};
   uint32_t size_bytes = 0;
@@ -97,9 +103,11 @@ class BoardHal {
   virtual LogicalEvent pollEvent() = 0;
 
   // Battery & Sensors
-  virtual BatteryInfo readBattery() = 0;
+  virtual BatteryInfo      readBattery() = 0;
+  virtual TempHumidityInfo readTempHumidity() = 0;
 
   // Storage (microSD)
+  virtual void   prepareSdSpi() = 0;
   virtual bool   mountSd() = 0;
   virtual void   unmountSd() = 0;
   virtual bool   isSdMounted() const = 0;

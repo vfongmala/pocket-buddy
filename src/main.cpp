@@ -1,186 +1,455 @@
 #include <Arduino.h>
 #include <cstdio>
+#include <cstring>
 
 #include "board_hal.h"
+#include "host_api.h"
+#include "os/AppRegistry.h"
+#include "os/AppRuntime.h"
+#include "os/SleepScreen.h"
+#include "os/SystemSettings.h"
 
 namespace {
 
 using namespace pocketbuddy;
 
-constexpr size_t   kMaxSdPreviewEntries = 8;
-constexpr uint32_t kActivePollWindowMs  = 2000;
+enum class OsScreen : uint8_t {
+  Launcher = 0,
+  Settings,
+  DeviceInfo,
+};
 
-LogicalEvent g_last_event   = LogicalEvent::None;
-uint32_t     g_event_count  = 0;
-uint32_t     g_last_act_ms  = 0;
-SdFileEntry  g_sd_entries[kMaxSdPreviewEntries];
-size_t       g_sd_count     = 0;
+constexpr uint32_t kActivePollWindowMs = 2000;
 
-void drawBringupScreen(BoardHal& board, const char* statusBanner = nullptr) {
+SystemSettings g_settings;
+AppRegistry    g_registry;
+OsScreen       g_screen        = OsScreen::Launcher;
+size_t         g_selected_idx  = 0;
+uint32_t       g_last_act_ms   = 0;
+char           g_notice[72]    = {};
+
+void setNotice(const char* msg) {
+  if (msg == nullptr) {
+    g_notice[0] = '\0';
+    return;
+  }
+  std::strncpy(g_notice, msg, sizeof(g_notice) - 1);
+  g_notice[sizeof(g_notice) - 1] = '\0';
+}
+
+uint8_t uiTextSize() {
+  return (g_settings.font_size_preset >= 1 && g_settings.font_size_preset <= 3)
+             ? g_settings.font_size_preset
+             : 2;
+}
+
+int16_t uiRowHeight() {
+  switch (uiTextSize()) {
+    case 1:  return 34;
+    case 3:  return 54;
+    case 2:
+    default: return 44;
+  }
+}
+
+int16_t uiRowStep() {
+  return uiRowHeight() + 10;
+}
+
+int16_t uiLineStep() {
+  switch (uiTextSize()) {
+    case 1:  return 20;
+    case 3:  return 36;
+    case 2:
+    default: return 28;
+  }
+}
+
+void drawHeader(BoardHal& board, const char* title) {
   Adafruit_GFX& gfx = board.gfx();
   const int16_t w = static_cast<int16_t>(board.screenWidth());
-  const int16_t h = static_cast<int16_t>(board.screenHeight());
-
   const BatteryInfo batt = board.readBattery();
 
-  board.clearBuffer();
-  gfx.setTextWrap(false);
-
-  // --- Top Header Bar ---
   gfx.fillRect(0, 0, w, 52, kColorBlack);
   gfx.setTextColor(kColorWhite);
+  gfx.setTextWrap(false);
   gfx.setTextSize(2);
   gfx.setCursor(16, 18);
-  gfx.print("pocket-buddy  1A");
+  gfx.print(title);
 
-  char hdrRight[40];
+  char right[40];
   if (batt.valid) {
-    std::snprintf(hdrRight, sizeof(hdrRight), "%s %d%%%s",
-                  wakeReasonName(board.wakeReason()),
+    std::snprintf(right, sizeof(right), "%s %d%%%s",
+                  board.isSdMounted() ? "SD" : "--",
                   static_cast<int>(batt.percent),
                   batt.charging ? "+" : "");
   } else {
-    std::snprintf(hdrRight, sizeof(hdrRight), "%s BAT?%s",
-                  wakeReasonName(board.wakeReason()),
-                  batt.charging ? "+" : "");
+    std::snprintf(right, sizeof(right), "%s BAT?", board.isSdMounted() ? "SD" : "--");
   }
   int16_t x1 = 0, y1 = 0;
   uint16_t tw = 0, th = 0;
-  gfx.getTextBounds(hdrRight, 0, 0, &x1, &y1, &tw, &th);
+  gfx.getTextBounds(right, 0, 0, &x1, &y1, &tw, &th);
   gfx.setCursor(w - static_cast<int16_t>(tw) - 16, 18);
-  gfx.print(hdrRight);
-
-  // --- Body ---
+  gfx.print(right);
   gfx.setTextColor(kColorBlack);
-  int16_t y = 74;
-
-  auto drawSection = [&](const char* title) {
-    gfx.setTextSize(2);
-    gfx.setCursor(16, y);
-    gfx.print(title);
-    y += 24;
-    gfx.drawFastHLine(16, y, w - 32, kColorBlack);
-    y += 14;
-  };
-
-  auto drawLine = [&](const char* text) {
-    gfx.setTextSize(2);
-    gfx.setCursor(20, y);
-    gfx.print(text);
-    y += 26;
-  };
-
-  char buf[96];
-
-  // Hardware & Memory
-  drawSection("HARDWARE");
-  std::snprintf(buf, sizeof(buf), "Board: %s (%s)", board.boardName(), board.chipArch());
-  drawLine(buf);
-  std::snprintf(buf, sizeof(buf), "Screen: %ux%u  Partials: %u/%u",
-                static_cast<unsigned>(board.screenWidth()),
-                static_cast<unsigned>(board.screenHeight()),
-                static_cast<unsigned>(board.partialRefreshCount()),
-                static_cast<unsigned>(board.maxPartialBeforeFull()));
-  drawLine(buf);
-  std::snprintf(buf, sizeof(buf), "Flash: %u MB  PSRAM: %u KB free",
-                static_cast<unsigned>(ESP.getFlashChipSize() / (1024 * 1024)),
-                static_cast<unsigned>(ESP.getFreePsram() / 1024));
-  drawLine(buf);
-
-  if (batt.valid) {
-    std::snprintf(buf, sizeof(buf), "Batt: %d%%  %u mV  %d mA%s",
-                  static_cast<int>(batt.percent),
-                  static_cast<unsigned>(batt.voltage_mv),
-                  static_cast<int>(batt.current_ma),
-                  batt.charging ? " [CHG]" : "");
-  } else {
-    std::snprintf(buf, sizeof(buf), "Batt: gauge unavailable%s",
-                  batt.charging ? " [CHG]" : "");
-  }
-  drawLine(buf);
-
-  y += 16;
-
-  // microSD
-  drawSection("MICROSD (SHARED SPI)");
-  if (board.isSdMounted()) {
-    std::snprintf(buf, sizeof(buf), "Status: Mounted (%u shown)",
-                  static_cast<unsigned>(g_sd_count));
-    drawLine(buf);
-    for (size_t i = 0; i < g_sd_count; ++i) {
-      if (g_sd_entries[i].is_dir) {
-        std::snprintf(buf, sizeof(buf), "  [DIR] %.28s", g_sd_entries[i].name);
-      } else {
-        std::snprintf(buf, sizeof(buf), "  %.24s (%u KB)",
-                      g_sd_entries[i].name,
-                      static_cast<unsigned>((g_sd_entries[i].size_bytes + 1023) / 1024));
-      }
-      drawLine(buf);
-    }
-  } else {
-    drawLine("Status: No card / not mounted");
-    drawLine("Insert FAT32+MBR card & press OK");
-  }
-
-  y += 16;
-
-  // Input Test
-  drawSection("INPUT & POWER TEST");
-  std::snprintf(buf, sizeof(buf), "Last Event: %s (#%lu)",
-                logicalEventName(g_last_event),
-                static_cast<unsigned long>(g_event_count));
-  drawLine(buf);
-  std::snprintf(buf, sizeof(buf), "Uptime: %lu s",
-                static_cast<unsigned long>(millis() / 1000));
-  drawLine(buf);
-
-  if (statusBanner != nullptr) {
-    y += 16;
-    gfx.fillRect(16, y, w - 32, 44, kColorBlack);
-    gfx.setTextColor(kColorWhite);
-    gfx.setTextSize(2);
-    gfx.setCursor(28, y + 14);
-    gfx.print(statusBanner);
-    gfx.setTextColor(kColorBlack);
-  }
-
-  // --- Controls Footer ---
-  const int16_t footerY = h - 76;
-  gfx.drawFastHLine(16, footerY, w - 32, kColorBlack);
-  gfx.setTextSize(2);
-  gfx.setCursor(16, footerY + 12);
-  gfx.print("UP/DN: test  OK: refresh");
-  gfx.setCursor(16, footerY + 40);
-  gfx.print("Hold UP: clear  OK: sleep/off");
 }
 
-void logBootDiagnostics(BoardHal& board) {
+void drawFooter(BoardHal& board, const char* line1, const char* line2) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+  const int16_t h = static_cast<int16_t>(board.screenHeight());
+  const int16_t footerY = h - 72;
+
+  gfx.drawFastHLine(16, footerY, w - 32, kColorBlack);
+  gfx.setTextColor(kColorBlack);
+  gfx.setTextSize(2);
+  gfx.setCursor(16, footerY + 12);
+  gfx.print(line1);
+  if (line2 != nullptr) {
+    gfx.setCursor(16, footerY + 38);
+    gfx.print(line2);
+  }
+}
+
+void drawRow(BoardHal& board, int16_t y, const char* left, const char* right, bool selected) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+  const uint8_t sz = uiTextSize();
+  const int16_t rowH = uiRowHeight();
+  const int16_t textY = y + (rowH - static_cast<int16_t>(sz * 8)) / 2;
+
+  gfx.setTextColor(kColorBlack);
+  if (selected) {
+    // Double border + left accent bar avoids solid-fill ghosting on partial refresh.
+    gfx.drawRect(16, y, w - 32, rowH, kColorBlack);
+    gfx.drawRect(18, y + 2, w - 36, rowH - 4, kColorBlack);
+    gfx.fillRect(16, y, 8, rowH, kColorBlack);
+  } else {
+    gfx.drawRect(16, y, w - 32, rowH, kColorBlack);
+  }
+
+  gfx.setTextSize(sz);
+  gfx.setCursor(32, textY);
+  if (selected) {
+    gfx.print("> ");
+  }
+  gfx.print(left);
+
+  if (right != nullptr && right[0] != '\0') {
+    int16_t x1 = 0, y1 = 0;
+    uint16_t tw = 0, th = 0;
+    gfx.getTextBounds(right, 0, 0, &x1, &y1, &tw, &th);
+    gfx.setCursor(w - static_cast<int16_t>(tw) - 28, textY);
+    gfx.print(right);
+  }
+}
+
+// --- Launcher Screen ---
+
+size_t launcherItemCount() {
+  // All discovered SD apps + 2 built-in Base OS items ("Settings", "Device Info").
+  return g_registry.count() + 2;
+}
+
+void drawLauncher(BoardHal& board) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+
+  board.clearBuffer();
+  drawHeader(board, "pocket-buddy");
+
+  int16_t y = 68;
+
+  if (g_notice[0] != '\0') {
+    gfx.fillRect(16, y, w - 32, 36, kColorBlack);
+    gfx.setTextColor(kColorWhite);
+    gfx.setTextSize(2);
+    gfx.setCursor(26, y + 10);
+    gfx.print(g_notice);
+    gfx.setTextColor(kColorBlack);
+    y += 48;
+  }
+
+  const uint8_t sz = uiTextSize();
+  const int16_t rowStep = uiRowStep();
+  const int16_t lineStep = uiLineStep();
+
+  // External apps section
+  gfx.setTextSize(sz);
+  gfx.setCursor(16, y);
+  gfx.print("APPS");
+  y += lineStep;
+
+  if (g_registry.count() == 0) {
+    const int16_t boxH = lineStep * 2 + 24;
+    gfx.drawRect(16, y, w - 32, boxH, kColorBlack);
+    gfx.setCursor(28, y + 12);
+    gfx.print(board.isSdMounted() ? "No apps installed yet." : "No microSD card.");
+    gfx.setCursor(28, y + 12 + lineStep);
+    gfx.print("Drop .elf in /apps/");
+    y += boxH + 16;
+  } else {
+    for (size_t i = 0; i < g_registry.count(); ++i) {
+      const AppEntry& app = g_registry.at(i);
+      const char* badge = app.compatible ? app.version : app.incompat_msg;
+      drawRow(board, y, app.name, badge, g_selected_idx == i);
+      y += rowStep;
+    }
+    y += 8;
+  }
+
+  // Built-in Base OS section
+  gfx.setTextSize(sz);
+  gfx.setCursor(16, y);
+  gfx.print("SYSTEM");
+  y += lineStep;
+
+  const size_t settingsIdx = g_registry.count();
+  const size_t infoIdx     = g_registry.count() + 1;
+
+  drawRow(board, y, "Settings", ">", g_selected_idx == settingsIdx);
+  y += rowStep;
+  drawRow(board, y, "Device Info", ">", g_selected_idx == infoIdx);
+
+  drawFooter(board, "UP/DN: select   OK: open", "Hold UP: clear  OK: sleep");
+}
+
+// --- Settings Screen ---
+
+constexpr size_t kSettingsItemCount = 5;
+
+void drawSettings(BoardHal& board) {
+  board.clearBuffer();
+  drawHeader(board, "Settings");
+
+  int16_t y = 76;
+  const int16_t step = uiRowStep();
+  char val[32];
+
+  drawRow(board, y, "Font Size", SettingsStore::fontSizeLabel(g_settings.font_size_preset),
+          g_selected_idx == 0);
+  y += step;
+
+  if (g_settings.sleep_timeout_sec == 0) {
+    std::strncpy(val, "Never", sizeof(val));
+  } else {
+    std::snprintf(val, sizeof(val), "%u min",
+                  static_cast<unsigned>(g_settings.sleep_timeout_sec / 60));
+  }
+  drawRow(board, y, "Timeout", val, g_selected_idx == 1);
+  y += step;
+
+  drawRow(board, y, "Sleep", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
+          g_selected_idx == 2);
+  y += step;
+
+  drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
+          g_selected_idx == 3);
+  y += step;
+
+  drawRow(board, y, "Back", "<", g_selected_idx == 4);
+
+  drawFooter(board, "UP/DN: move   OK: change", "Hold UP: back");
+}
+
+// --- Device Info Screen ---
+
+void drawDeviceInfo(BoardHal& board) {
+  Adafruit_GFX& gfx = board.gfx();
   const BatteryInfo batt = board.readBattery();
-  Serial.println();
-  Serial.println("=== pocket-buddy: Phase 1A Bring-up ===");
-  Serial.printf("Board:  %s (%s)\n", board.boardName(), board.chipArch());
-  Serial.printf("Wake:   %s\n", wakeReasonName(board.wakeReason()));
-  Serial.printf("Chip:   %s rev %d\n", ESP.getChipModel(), ESP.getChipRevision());
-  Serial.printf("Flash:  %u MB\n", static_cast<unsigned>(ESP.getFlashChipSize() / (1024 * 1024)));
-  Serial.printf("PSRAM:  %u KB (free: %u KB)\n",
-                static_cast<unsigned>(ESP.getPsramSize() / 1024),
-                static_cast<unsigned>(ESP.getFreePsram() / 1024));
-  Serial.printf("Heap:   %u KB free\n", static_cast<unsigned>(ESP.getFreeHeap() / 1024));
-  Serial.printf("Screen: %ux%u\n",
+  const TempHumidityInfo env = board.readTempHumidity();
+
+  board.clearBuffer();
+  drawHeader(board, "Device Info");
+
+  int16_t y = 76;
+  const uint8_t sz = uiTextSize();
+  const int16_t step = uiLineStep();
+  char buf[80];
+  auto line = [&](const char* txt) {
+    gfx.setTextSize(sz);
+    gfx.setCursor(20, y);
+    gfx.print(txt);
+    y += step;
+  };
+
+  std::snprintf(buf, sizeof(buf), "Board:   %s", board.boardName());
+  line(buf);
+  std::snprintf(buf, sizeof(buf), "Arch:    %s  HostApi: v%u",
+                board.chipArch(), static_cast<unsigned>(PB_HOST_API_VERSION));
+  line(buf);
+  std::snprintf(buf, sizeof(buf), "Screen:  %ux%u",
                 static_cast<unsigned>(board.screenWidth()),
                 static_cast<unsigned>(board.screenHeight()));
+  line(buf);
+  std::snprintf(buf, sizeof(buf), "Flash:   %u MB",
+                static_cast<unsigned>(ESP.getFlashChipSize() / (1024 * 1024)));
+  line(buf);
+  std::snprintf(buf, sizeof(buf), "PSRAM:   %u KB free",
+                static_cast<unsigned>(ESP.getFreePsram() / 1024));
+  line(buf);
+  std::snprintf(buf, sizeof(buf), "Heap:    %u KB free",
+                static_cast<unsigned>(ESP.getFreeHeap() / 1024));
+  line(buf);
+
   if (batt.valid) {
-    Serial.printf("Batt:   %d%% (%u mV, %d mA, chg=%d)\n",
+    std::snprintf(buf, sizeof(buf), "Battery: %d%%  %u mV  %d mA",
                   static_cast<int>(batt.percent),
                   static_cast<unsigned>(batt.voltage_mv),
-                  static_cast<int>(batt.current_ma),
-                  batt.charging ? 1 : 0);
+                  static_cast<int>(batt.current_ma));
   } else {
-    Serial.printf("Batt:   BQ27220 not responding (chg=%d)\n", batt.charging ? 1 : 0);
+    std::snprintf(buf, sizeof(buf), "Battery: unavailable");
   }
-  Serial.printf("SD:     %s (%u entries)\n",
-                board.isSdMounted() ? "mounted" : "not mounted",
-                static_cast<unsigned>(g_sd_count));
+  line(buf);
+
+  if (env.valid) {
+    std::snprintf(buf, sizeof(buf), "Room:    %.1f C  %.0f%% RH",
+                  static_cast<double>(env.temperature_c),
+                  static_cast<double>(env.humidity_rh));
+  } else {
+    std::snprintf(buf, sizeof(buf), "Room:    SHT40 unavailable");
+  }
+  line(buf);
+
+  std::snprintf(buf, sizeof(buf), "microSD: %s (%u apps)",
+                board.isSdMounted() ? "Mounted" : "No card",
+                static_cast<unsigned>(g_registry.count()));
+  line(buf);
+
+  drawFooter(board, "OK / Hold UP: back", "Hold OK: sleep / power off");
+}
+
+void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
+  switch (g_screen) {
+    case OsScreen::Settings:   drawSettings(board);   break;
+    case OsScreen::DeviceInfo: drawDeviceInfo(board); break;
+    case OsScreen::Launcher:
+    default:                   drawLauncher(board);   break;
+  }
+  board.refresh(forceFull);
+}
+
+void enterBaseOsSleep(BoardHal& board) {
+  BootGuard::clearLastApp();
+  drawSleepWallpaper(board, g_settings.sleep_wallpaper);
+  board.refresh(true);
+  Serial.println("[os] Entering deep sleep");
+  Serial.flush();
+  board.enterDeepSleep();
+}
+
+void enterBaseOsPowerOff(BoardHal& board) {
+  BootGuard::clearLastApp();
+  drawSleepWallpaper(board, SleepWallpaperStyle::Minimal, "Powering off...");
+  board.refresh(true);
+  Serial.println("[os] Powering off");
+  Serial.flush();
+  board.powerOff();
+}
+
+void launchAppAndReturn(BoardHal& board, const AppEntry& app, PbWakeReason wakeReason) {
+  const AppRunResult res = AppRuntime::runApp(app, wakeReason);
+  if (!res.launched && res.error_msg[0] != '\0') {
+    setNotice(res.error_msg);
+  } else {
+    setNotice(nullptr);
+  }
+  // Refresh Launcher cleanly when returning from an app.
+  g_screen = OsScreen::Launcher;
+  g_last_act_ms = millis();
+  renderCurrentScreen(board, true);
+}
+
+void handleEvent(BoardHal& board, LogicalEvent ev) {
+  if (ev == LogicalEvent::PowerSleep) {
+    enterBaseOsSleep(board);
+    return;
+  }
+  if (ev == LogicalEvent::PowerOff) {
+    enterBaseOsPowerOff(board);
+    return;
+  }
+
+  // Clear one-shot notice banners on the next user interaction.
+  setNotice(nullptr);
+
+  if (g_screen == OsScreen::Launcher) {
+    const size_t total = launcherItemCount();
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (total - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % total;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      renderCurrentScreen(board, true);  // Force full clear on Launcher
+    } else if (ev == LogicalEvent::Confirm) {
+      if (g_selected_idx < g_registry.count()) {
+        launchAppAndReturn(board, g_registry.at(g_selected_idx), PB_WAKE_LAUNCH);
+      } else if (g_selected_idx == g_registry.count()) {
+        g_screen = OsScreen::Settings;
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      } else {
+        g_screen = OsScreen::DeviceInfo;
+        renderCurrentScreen(board, true);
+      }
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::Settings) {
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (kSettingsItemCount - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % kSettingsItemCount;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::Launcher;
+      g_selected_idx = g_registry.count();
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      bool forceFull = false;
+      switch (g_selected_idx) {
+        case 0:
+          g_settings.font_size_preset = SettingsStore::nextFontSizePreset(g_settings.font_size_preset);
+          SettingsStore::save(g_settings);
+          AppRuntime::syncSettings(g_settings);
+          forceFull = true;
+          break;
+        case 1:
+          g_settings.sleep_timeout_sec = SettingsStore::nextTimeoutPreset(g_settings.sleep_timeout_sec);
+          SettingsStore::save(g_settings);
+          break;
+        case 2:
+          g_settings.sleep_wallpaper = SettingsStore::nextWallpaperStyle(g_settings.sleep_wallpaper);
+          SettingsStore::save(g_settings);
+          break;
+        case 3:
+          if (!board.isSdMounted()) {
+            board.mountSd();
+          }
+          g_registry.scan(board);
+          break;
+        case 4:
+          g_screen = OsScreen::Launcher;
+          g_selected_idx = g_registry.count();
+          forceFull = true;
+          break;
+      }
+      renderCurrentScreen(board, forceFull);
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::DeviceInfo) {
+    if (ev == LogicalEvent::Confirm || ev == LogicalEvent::Back) {
+      g_screen = OsScreen::Launcher;
+      g_selected_idx = g_registry.count() + 1;
+      renderCurrentScreen(board, true);
+    }
+  }
 }
 
 }  // namespace
@@ -191,20 +460,46 @@ void setup() {
 
   Serial.begin(115200);
   const uint32_t start = millis();
-  while (!Serial && (millis() - start) < 1500) {
+  while (!Serial && (millis() - start) < 1200) {
     delay(10);
   }
 
+  Serial.println();
+  Serial.println("=== pocket-buddy Base OS (Phase 1B) ===");
+
+  SettingsStore::load(g_settings);
+  const bool hadCrashLoop = BootGuard::checkCrashLoop();
+
   if (board.mountSd()) {
-    g_sd_count = board.listSdRoot(g_sd_entries, kMaxSdPreviewEntries);
+    g_registry.scan(board);
+  }
+  Serial.printf("[os] SD=%s, apps=%u, timeout=%us, font=%s, wallpaper=%s\n",
+                board.isSdMounted() ? "mounted" : "none",
+                static_cast<unsigned>(g_registry.count()),
+                static_cast<unsigned>(g_settings.sleep_timeout_sec),
+                SettingsStore::fontSizeLabel(g_settings.font_size_preset),
+                SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper));
+
+  AppRuntime::init(board, g_settings);
+
+  // Auto-resume the last active app after deep sleep (protected by BootGuard).
+  if (!hadCrashLoop && board.wakeReason() == WakeReason::ButtonWake) {
+    const AppEntry* resumeApp = g_registry.findById(BootGuard::lastAppId());
+    if (resumeApp != nullptr && resumeApp->compatible) {
+      Serial.printf("[os] Auto-resuming '%s'\n", resumeApp->id);
+      launchAppAndReturn(board, *resumeApp, PB_WAKE_RESUME);
+      return;
+    }
   }
 
-  logBootDiagnostics(board);
+  if (hadCrashLoop) {
+    setNotice("App crashed -> returned to Launcher");
+  }
 
-  drawBringupScreen(board);
-  board.refresh(true);  // Full clear on boot
-
-  g_last_act_ms = millis();
+  g_screen       = OsScreen::Launcher;
+  g_selected_idx = 0;
+  g_last_act_ms  = millis();
+  renderCurrentScreen(board, true);
 }
 
 void loop() {
@@ -212,45 +507,20 @@ void loop() {
   const LogicalEvent ev = board.pollEvent();
 
   if (ev != LogicalEvent::None) {
-    g_last_event  = ev;
-    ++g_event_count;
     g_last_act_ms = millis();
-
-    Serial.printf("[input] %s (#%lu)\n",
-                  logicalEventName(ev),
-                  static_cast<unsigned long>(g_event_count));
-
-    if (ev == LogicalEvent::PowerSleep) {
-      drawBringupScreen(board, "Sleeping... Press OK to wake");
-      board.refresh(true);
-      Serial.println("[power] Entering deep sleep");
-      Serial.flush();
-      board.enterDeepSleep();
-      return;
-    }
-
-    if (ev == LogicalEvent::PowerOff) {
-      drawBringupScreen(board, "Powering off...");
-      board.refresh(true);
-      Serial.println("[power] Powering off");
-      Serial.flush();
-      board.powerOff();
-      return;
-    }
-
-    if (ev == LogicalEvent::Confirm && !board.isSdMounted()) {
-      if (board.mountSd()) {
-        g_sd_count = board.listSdRoot(g_sd_entries, kMaxSdPreviewEntries);
-      }
-    }
-
-    const bool forceFull = (ev == LogicalEvent::Back);
-    drawBringupScreen(board);
-    board.refresh(forceFull);
+    handleEvent(board, ev);
     return;
   }
 
-  // Stay responsive during active interaction; drop into light sleep when idle.
+  // Enforce configured screen sleep timeout.
+  if (g_settings.sleep_timeout_sec > 0) {
+    const uint32_t limitMs = static_cast<uint32_t>(g_settings.sleep_timeout_sec) * 1000u;
+    if ((millis() - g_last_act_ms) >= limitMs) {
+      enterBaseOsSleep(board);
+      return;
+    }
+  }
+
   if ((millis() - g_last_act_ms) >= kActivePollWindowMs) {
     board.enterLightSleep(500);
   } else {

@@ -1,0 +1,27 @@
+{
+  "name": "elf_loader",
+  "version": "1.0.0",
+  "description": "Espressif ELF Loader vendored for Pocket Buddy (ESP32-S3 Xtensa + future RISC-V)",
+  "license": "Apache-2.0",
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src",
+    "srcFilter": [
+      "+<*.c>",
+      "+<arch/esp_elf_xtensa.c>",
+      "-<arch/esp_elf_riscv.c>"
+    ],
+    "flags": [
+      "-DCONFIG_ELF_LOADER=1",
+      "-DCONFIG_ELF_LOADER_BUS_ADDRESS_MIRROR=1",
+      "-DCONFIG_ELF_LOADER_LOAD_PSRAM=1",
+      "-DCONFIG_ELF_LOADER_CACHE_OFFSET=1",
+      "-DCONFIG_ELF_LOADER_LIBC_SYMBOLS=1",
+      "-DCONFIG_ELF_LOADER_ESPIDF_SYMBOLS=1",
+      "-DCONFIG_ELF_LOADER_NUMBER_SYMBOLS=16",
+      "-DELF_LOADER_VER_MAJOR=1",
+      "-DELF_LOADER_VER_MINOR=0",
+      "-DELF_LOADER_VER_PATCH=0"
+    ]
+  }
+}
