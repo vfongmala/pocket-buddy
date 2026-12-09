@@ -9,6 +9,7 @@
 #include "os/ConnectMode.h"
 #include "os/SleepScreen.h"
 #include "os/SystemSettings.h"
+#include "os/TtfFontEngine.h"
 
 namespace {
 
@@ -24,6 +25,7 @@ constexpr uint32_t kActivePollWindowMs = 2000;
 
 SystemSettings g_settings;
 AppRegistry    g_registry;
+TtfFontEngine  g_font_engine;
 OsScreen       g_screen        = OsScreen::Launcher;
 size_t         g_selected_idx  = 0;
 uint32_t       g_last_act_ms   = 0;
@@ -226,7 +228,7 @@ void drawSettings(BoardHal& board) {
   board.clearBuffer();
   drawHeader(board, "Settings");
 
-  int16_t y = 76;
+  int16_t y = 84;
   const int16_t step = uiRowStep();
   char val[32];
 
@@ -483,14 +485,14 @@ void setup() {
   if (board.mountSd()) {
     g_registry.scan(board);
   }
-  Serial.printf("[os] SD=%s, apps=%u, timeout=%us, font=%s, wallpaper=%s\n",
+  Serial.printf("[os] SD=%s, apps=%u, timeout=%us, ui_font=%s, wallpaper=%s\n",
                 board.isSdMounted() ? "mounted" : "none",
                 static_cast<unsigned>(g_registry.count()),
                 static_cast<unsigned>(g_settings.sleep_timeout_sec),
                 SettingsStore::fontSizeLabel(g_settings.font_size_preset),
                 SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper));
 
-  AppRuntime::init(board, g_settings);
+  AppRuntime::init(board, g_settings, g_font_engine);
 
   // Auto-resume the last active app after deep sleep (protected by BootGuard).
   if (!hadCrashLoop && board.wakeReason() == WakeReason::ButtonWake) {

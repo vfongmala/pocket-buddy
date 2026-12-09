@@ -1,0 +1,16 @@
+{
+  "name": "stb",
+  "version": "1.0.0",
+  "description": "Public-domain stb_truetype + stb_image configured with ESP32 PSRAM allocators",
+  "license": "MIT",
+  "build": {
+    "includeDir": "src",
+    "srcDir": "src",
+    "flags": [
+      "-Wno-unused-function",
+      "-Wno-unused-variable",
+      "-Wno-sign-compare",
+      "-Wno-unused-but-set-variable"
+    ]
+  }
+}

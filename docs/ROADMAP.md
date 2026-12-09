@@ -60,9 +60,9 @@ Aligned with the full ecosystem spec in [pocket-buddy-spec.md](../../../docs/poc
 - [x] Build & run `com.pocketbuddy.room` (SHT40 temp/humidity over `HostApi`, verifying capability checks & sleep resume)
 
 ### Phase 2: E-Reader App v1 (Boss Fight)
-- [ ] Upgrade Base OS text engine behind `HostApi`: `.ttf` rasteriser + PSRAM glyph cache (`/fonts/*.ttf`, arbitrary font sizes)
-- [ ] Add versioned `HostApi` extension sub-tables: `host->zip` (streaming inflate) and `host->ui` (header, list, dialog, progress bar, status bar)
-- [ ] Build `com.pocketbuddy.reader` as an external `.elf` app in `pocket-buddy-apps`: parse `.epub` (zip + XHTML) and `.txt` from `/books/` in PSRAM, word wrap, pagination, persistent position across sleep/power cycles
+- [x] Upgrade Base OS text engine behind `HostApi`: `.ttf` rasteriser + PSRAM glyph cache (`/fonts/*.ttf`, arbitrary font sizes, app-selectable via `host->ui->set_font()`)
+- [x] Add versioned `HostApi` extension sub-tables: `host->zip` (PSRAM inflate), `host->ui` (TTF text, 1-bit dithered images, header, list, progress bar, footer), and directory iteration (`dir_open`/`dir_next`/`dir_close`)
+- [x] Build `com.pocketbuddy.reader` as an external `.elf`/`.pba` app in `pocket-buddy-apps`: parse `.epub` (ZIP + XHTML + inline images) and `.txt` from `/books/` in PSRAM, word wrap, pagination, in-app font & size settings, chapter jump, and persistent position across sleep/power cycles
 - [ ] Milestone: two weeks of daily reading on `pocket-buddy`
 
 ### Phase 3: Connectivity, Local HTTP/Web UI & Dual-Slot OTA
