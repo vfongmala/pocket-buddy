@@ -68,7 +68,8 @@ void triggerAppSleep() {
   if (g_sleep_cb != nullptr) {
     g_sleep_cb(g_sleep_ctx);
   }
-  drawSleepWallpaper(*g_board, g_settings->sleep_wallpaper, "Press OK to resume");
+  drawSleepWallpaper(*g_board, g_settings->sleep_wallpaper,
+                     nullptr, g_settings->sleep_wallpaper_file);
   g_board->refresh(true);
   Serial.println("[runtime] Entering deep sleep (auto-resume enabled)");
   Serial.flush();

@@ -11,12 +11,15 @@ enum class SleepWallpaperStyle : uint8_t {
   Minimal = 0,
   Geometric = 1,
   Blank = 2,
+  Custom = 3,
+  Random = 4,
 };
 
 struct SystemSettings {
   uint16_t            sleep_timeout_sec = 300;  // 0 = Never; presets: 60, 180, 300, 600, 0
   uint8_t             font_size_preset  = 2;    // 1 = Small, 2 = Medium, 3 = Large
   SleepWallpaperStyle sleep_wallpaper   = SleepWallpaperStyle::Minimal;
+  char                sleep_wallpaper_file[64] = {};
   char                wifi_ssid[33]     = {};
   char                wifi_pass[65]     = {};
   int16_t             tz_offset_min     = 0;     // Minutes from UTC (e.g. +660 = UTC+11:00)

@@ -19,6 +19,12 @@ class ImageRenderer {
                    int16_t x, int16_t y, uint16_t maxW, uint16_t maxH,
                    const uint8_t* data, size_t len,
                    uint16_t* outDrawnW, uint16_t* outDrawnH);
+
+  // Decodes, aspect-fills (center-crops) to cover targetW x targetH completely,
+  // dithers to 1-bit Floyd-Steinberg, and draws at (x, y).
+  static bool drawCover(Adafruit_GFX& gfx,
+                        int16_t x, int16_t y, uint16_t targetW, uint16_t targetH,
+                        const uint8_t* data, size_t len);
 };
 
 }  // namespace pocketbuddy
