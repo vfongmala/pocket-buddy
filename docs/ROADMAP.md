@@ -77,8 +77,8 @@ Aligned with the full ecosystem spec in [pocket-buddy-spec.md](../../../docs/poc
 - [x] Add `host->net` (on-demand Wi-Fi + HTTP/HTTPS streaming client + KOReader partial-MD5) to `HostApi` v3
 - [x] Deploy personal OPDS + KOSync server (BookOrbit Docker Compose stack under `server/`)
 - [x] Add OPDS book downloads and two-way KOSync (`pb:v1:spine=N:blk=B:off=C` + `percentage` fallback) to `com.pocketbuddy.reader`
-- [ ] Create `pocket-buddy-android` repo (Native Kotlin + Jetpack Compose): Sticky Device/App Manager + Readium Kotlin EPUB reader with two-way KOSync
-- [ ] Milestone: finish a chapter on Android, continue mid-sentence on Sticky
+- [x] Create `pocket-buddy-android` repo (Native Kotlin + Jetpack Compose): Sticky Device/App Manager + Readium Kotlin EPUB reader with two-way KOSync
+- [x] Milestone: finish a chapter on Android, continue mid-sentence on Sticky
 
 ### Phase 5: Community Ecosystem & Hardware Expansion
 - [ ] Publish community app template repo + GitHub Actions multi-arch `.pba` build workflow + `HostApi` docs
