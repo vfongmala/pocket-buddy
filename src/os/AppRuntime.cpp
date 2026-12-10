@@ -12,6 +12,7 @@
 #include <esp_sleep.h>
 
 #include "ImageRenderer.h"
+#include "PowerMenu.h"
 #include "SleepScreen.h"
 #include "ZipArchive.h"
 #include "esp_elf.h"
@@ -84,11 +85,27 @@ void triggerAppPowerOff() {
   if (g_sleep_cb != nullptr) {
     g_sleep_cb(g_sleep_ctx);
   }
-  drawSleepWallpaper(*g_board, SleepWallpaperStyle::Minimal, "Powering off...");
+  drawSleepWallpaper(*g_board, SleepWallpaperStyle::Minimal, "Powered Off - Hold OK to boot");
   g_board->refresh(true);
   Serial.println("[runtime] Powering off");
   Serial.flush();
   g_board->powerOff();
+}
+
+void triggerAppRestart() {
+  if (g_board == nullptr) {
+    return;
+  }
+  BootGuard::clearLastApp();
+  if (g_sleep_cb != nullptr) {
+    g_sleep_cb(g_sleep_ctx);
+  }
+  drawSleepWallpaper(*g_board, SleepWallpaperStyle::Minimal, "Restarting...");
+  g_board->refresh(true);
+  Serial.println("[runtime] Restarting");
+  Serial.flush();
+  delay(200);
+  ESP.restart();
 }
 
 // --- HostApi C trampoline implementations ---
@@ -160,8 +177,17 @@ PbEvent api_poll_event(void) {
   const LogicalEvent ev = g_board->pollEvent();
   if (ev != LogicalEvent::None) {
     g_app_idle_ms = millis();
-    if (ev == LogicalEvent::PowerSleep) {
-      triggerAppSleep();
+    if (ev == LogicalEvent::PowerSleep && g_settings != nullptr) {
+      const PowerAction act = showPowerMenu(*g_board, *g_settings);
+      g_app_idle_ms = millis();
+      if (act == PowerAction::Sleep) {
+        triggerAppSleep();
+      } else if (act == PowerAction::PowerOff) {
+        triggerAppPowerOff();
+      } else if (act == PowerAction::Restart) {
+        triggerAppRestart();
+      }
+      return PB_EVENT_NONE;
     } else if (ev == LogicalEvent::PowerOff) {
       triggerAppPowerOff();
     }

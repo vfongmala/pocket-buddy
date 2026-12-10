@@ -11,6 +11,7 @@
 #include "os/AppRuntime.h"
 #include "os/ConnectMode.h"
 #include "os/OtaUpdater.h"
+#include "os/PowerMenu.h"
 #include "os/SleepScreen.h"
 #include "os/SystemSettings.h"
 #include "os/TtfFontEngine.h"
@@ -279,7 +280,7 @@ void drawLauncher(BoardHal& board) {
 
   drawFooter(board,
              board.isTouchReady() ? "Tap row or UP/DN + OK" : "UP/DN: select   OK: open",
-             "Hold UP: clear  OK: sleep");
+             "Hold UP: clear  OK: power menu");
 }
 
 // --- Settings Screen ---
@@ -578,11 +579,21 @@ void enterBaseOsSleep(BoardHal& board) {
 
 void enterBaseOsPowerOff(BoardHal& board) {
   BootGuard::clearLastApp();
-  drawSleepWallpaper(board, SleepWallpaperStyle::Minimal, "Powering off...");
+  drawSleepWallpaper(board, SleepWallpaperStyle::Minimal, "Powered Off - Hold OK to boot");
   board.refresh(true);
   Serial.println("[os] Powering off");
   Serial.flush();
   board.powerOff();
+}
+
+void enterBaseOsRestart(BoardHal& board) {
+  BootGuard::clearLastApp();
+  drawSleepWallpaper(board, SleepWallpaperStyle::Minimal, "Restarting...");
+  board.refresh(true);
+  Serial.println("[os] Restarting");
+  Serial.flush();
+  delay(200);
+  ESP.restart();
 }
 
 void launchAppAndReturn(BoardHal& board, const AppEntry& app, PbWakeReason wakeReason) {
@@ -600,7 +611,14 @@ void launchAppAndReturn(BoardHal& board, const AppEntry& app, PbWakeReason wakeR
 
 void handleEvent(BoardHal& board, LogicalEvent ev) {
   if (ev == LogicalEvent::PowerSleep) {
-    enterBaseOsSleep(board);
+    const PowerAction act = showPowerMenu(board, g_settings);
+    if (act == PowerAction::Sleep) {
+      enterBaseOsSleep(board);
+    } else if (act == PowerAction::PowerOff) {
+      enterBaseOsPowerOff(board);
+    } else if (act == PowerAction::Restart) {
+      enterBaseOsRestart(board);
+    }
     return;
   }
   if (ev == LogicalEvent::PowerOff) {

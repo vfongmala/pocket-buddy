@@ -143,8 +143,12 @@ bool StickyBoard::init() {
   // 1. Latch battery power & charger first thing on boot.
   holdPowerRails();
 
+  pinMode(StickyPins::BTN_OK_PWR, INPUT_PULLUP);
+  pinMode(StickyPins::CHG_STATUS, INPUT_PULLUP);
+
   // Record wake reason before sleep state is modified.
-  switch (esp_sleep_get_wakeup_cause()) {
+  const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  switch (wakeCause) {
     case ESP_SLEEP_WAKEUP_EXT0:
     case ESP_SLEEP_WAKEUP_EXT1:
     case ESP_SLEEP_WAKEUP_GPIO:
@@ -158,6 +162,45 @@ bool StickyBoard::init() {
       break;
   }
 
+  // Require holding OK for ~550ms on deep-sleep wake or battery cold boot to prevent
+  // accidental pocket wakes/boots. Skip when USB is attached or on software restart.
+  const bool usbPresent = (digitalRead(StickyPins::CHG_STATUS) == LOW);
+  const bool isDeepWake = (wakeCause == ESP_SLEEP_WAKEUP_EXT0);
+  const bool isBattColdBoot = (!usbPresent && wakeCause == ESP_SLEEP_WAKEUP_UNDEFINED &&
+                               esp_reset_reason() == ESP_RST_POWERON);
+  if (isDeepWake || isBattColdBoot) {
+    const uint32_t holdStart = millis();
+    bool heldLongEnough = true;
+    while ((millis() - holdStart) < kWakeConfirmHoldMs) {
+      if (digitalRead(StickyPins::BTN_OK_PWR) != LOW) {
+        heldLongEnough = false;
+        break;
+      }
+      delay(10);
+    }
+    if (!heldLongEnough) {
+      if (isDeepWake) {
+        gpio_hold_en(static_cast<gpio_num_t>(StickyPins::PWR_HOLD));
+        gpio_hold_en(static_cast<gpio_num_t>(StickyPins::PWR_LOCK));
+        gpio_hold_en(static_cast<gpio_num_t>(StickyPins::CHG_ENABLE));
+        gpio_hold_en(static_cast<gpio_num_t>(StickyPins::TOUCH_EN));
+        gpio_deep_sleep_hold_en();
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+        esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(StickyPins::BTN_OK_PWR), 0);
+        esp_deep_sleep_start();
+      } else {
+        gpio_deep_sleep_hold_dis();
+        releaseGpioHold(StickyPins::PWR_HOLD);
+        releaseGpioHold(StickyPins::PWR_LOCK);
+        digitalWrite(StickyPins::PWR_HOLD, LOW);
+        digitalWrite(StickyPins::PWR_LOCK, LOW);
+        delay(200);
+        esp_deep_sleep_start();
+      }
+    }
+    ignore_ok_until_up_ = true;
+  }
+
   // Release any sleep holds on peripheral power/CS pins.
   releaseGpioHold(StickyPins::EPD_PWR_EN);
   releaseGpioHold(StickyPins::SD_PWR_EN);
@@ -165,11 +208,9 @@ bool StickyBoard::init() {
   releaseGpioHold(StickyPins::SD_CS);
   releaseGpioHold(StickyPins::TOUCH_EN);
 
-  // 2. Buttons & charge status inputs (active-LOW with 10K external pull-ups).
-  pinMode(StickyPins::BTN_OK_PWR, INPUT_PULLUP);
+  // 2. Remaining buttons (active-LOW with 10K external pull-ups).
   pinMode(StickyPins::BTN_UP, INPUT_PULLUP);
   pinMode(StickyPins::BTN_DOWN, INPUT_PULLUP);
-  pinMode(StickyPins::CHG_STATUS, INPUT_PULLUP);
   attachButtonInterrupts();
 
   // 3. Configure shared SPI chip selects HIGH before starting SPI.
@@ -206,6 +247,22 @@ bool StickyBoard::init() {
 
 void StickyBoard::clearBuffer() {
   display_.clearBuffer(kColorWhite);
+}
+
+bool StickyBoard::copyFramebufferOut(uint8_t* dst, size_t len) const {
+  if (dst == nullptr || len < StickySsd1677::kBufferSize) {
+    return false;
+  }
+  std::memcpy(dst, display_.framebuffer(), StickySsd1677::kBufferSize);
+  return true;
+}
+
+bool StickyBoard::copyFramebufferIn(const uint8_t* src, size_t len) {
+  if (src == nullptr || len < StickySsd1677::kBufferSize) {
+    return false;
+  }
+  std::memcpy(display_.framebuffer(), src, StickySsd1677::kBufferSize);
+  return true;
 }
 
 void StickyBoard::refresh(bool forceFull) {
@@ -260,7 +317,16 @@ LogicalEvent StickyBoard::pollEvent() {
     }
   };
 
-  latchPress(btn_ok_);
+  // Ignore OK until released after a hold-to-wake/boot so it cannot fire Confirm or PowerMenu.
+  if (ignore_ok_until_up_) {
+    btn_ok_.isr_latched = false;
+    btn_ok_.stable_pressed = false;
+    if (digitalRead(btn_ok_.pin) != LOW) {
+      ignore_ok_until_up_ = false;
+    }
+  } else {
+    latchPress(btn_ok_);
+  }
   latchPress(btn_up_);
   latchPress(btn_down_);
 
@@ -271,12 +337,17 @@ LogicalEvent StickyBoard::pollEvent() {
     return ev;
   };
 
-  // --- OK / Power button (short: Confirm, 1.2s release: PowerSleep, 3s hold: PowerOff) ---
+  // --- OK / Power button (short: Confirm, 0.8s hold: Power Menu / Sleep, 6s hold: emergency PowerOff) ---
   if (btn_ok_.stable_pressed) {
     if (digitalRead(btn_ok_.pin) == LOW) {
       btn_ok_.release_start_ms = 0;
-      if (!btn_ok_.long_fired && (now - btn_ok_.press_start_ms) >= kPowerOffHoldMs) {
+      const uint32_t held = now - btn_ok_.press_start_ms;
+      if (!btn_ok_.long_fired && held >= kSleepHoldMs) {
         btn_ok_.long_fired = true;
+        return emit(LogicalEvent::PowerSleep);
+      }
+      if (btn_ok_.long_fired && held >= kPowerOffHoldMs) {
+        btn_ok_.press_start_ms = now;  // Prevent repeated immediate triggers
         return emit(LogicalEvent::PowerOff);
       }
     } else {
@@ -287,8 +358,8 @@ LogicalEvent StickyBoard::pollEvent() {
         const bool alreadyFired = btn_ok_.long_fired;
         btn_ok_.stable_pressed = false;
         btn_ok_.long_fired     = false;
-        if (!alreadyFired) {
-          return emit((held >= kSleepHoldMs) ? LogicalEvent::PowerSleep : LogicalEvent::Confirm);
+        if (!alreadyFired && held < kConfirmMaxHoldMs) {
+          return emit(LogicalEvent::Confirm);
         }
       }
     }

@@ -227,7 +227,7 @@ void drawSleepWallpaper(BoardHal& board,
   gfx.print(title);
 
   const char* sub = (subtitle != nullptr) ? subtitle
-                    : (fallbackReason[0] != '\0' ? fallbackReason : "Press OK to wake");
+                    : (fallbackReason[0] != '\0' ? fallbackReason : "Hold OK to wake");
   gfx.setTextSize(2);
   gfx.getTextBounds(sub, 0, 0, &x1, &y1, &tw, &th);
   gfx.setCursor((w - static_cast<int16_t>(tw)) / 2, h / 2 + 22);

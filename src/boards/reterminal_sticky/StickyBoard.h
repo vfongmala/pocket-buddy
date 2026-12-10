@@ -21,6 +21,9 @@ class StickyBoard final : public BoardHal {
   void          refresh(bool forceFull = false) override;
   uint8_t       partialRefreshCount() const override { return partial_count_; }
   uint8_t       maxPartialBeforeFull() const override { return kMaxPartialBeforeFull; }
+  size_t        framebufferSize() const override { return StickySsd1677::kBufferSize; }
+  bool          copyFramebufferOut(uint8_t* dst, size_t len) const override;
+  bool          copyFramebufferIn(const uint8_t* src, size_t len) override;
 
   LogicalEvent     pollEvent() override;
   bool             pollTouch(TouchEvent& out) override;
@@ -46,9 +49,11 @@ class StickyBoard final : public BoardHal {
   static constexpr uint8_t  kMaxPartialBeforeFull = 10;
   static constexpr uint32_t kSpiClockHz           = 10000000;  // 10 MHz safe for shared EPD + SD bus
   static constexpr uint32_t kReleaseDebounceMs    = 15;
+  static constexpr uint32_t kConfirmMaxHoldMs     = 400;
   static constexpr uint32_t kBackHoldMs           = 600;
-  static constexpr uint32_t kSleepHoldMs          = 1200;
-  static constexpr uint32_t kPowerOffHoldMs       = 3000;
+  static constexpr uint32_t kWakeConfirmHoldMs    = 550;
+  static constexpr uint32_t kSleepHoldMs          = 800;
+  static constexpr uint32_t kPowerOffHoldMs       = 6000;
   static constexpr int16_t  kTouchTapSlopPx       = 28;
   static constexpr int16_t  kTouchSwipeMinPx      = 48;
   static constexpr uint32_t kTouchLongPressMs     = 550;
@@ -85,6 +90,7 @@ class StickyBoard final : public BoardHal {
   bool       sd_mounted_            = false;
   bool       i2c_sensors_ready_     = false;
   bool       rtc_ready_             = false;
+  bool       ignore_ok_until_up_    = false;
   uint8_t    touch_addr_            = 0;
   bool       touch_pressed_         = false;
   bool       touch_moved_           = false;

@@ -22,6 +22,8 @@ class StickySsd1677 final : public Adafruit_GFX {
   void refreshFull();
   void refreshFast();
   void hibernate();
+  const uint8_t* framebuffer() const { return fb_; }
+  uint8_t*       framebuffer() { return fb_; }
 
   // Adafruit_GFX overrides
   void drawPixel(int16_t x, int16_t y, uint16_t color) override;
