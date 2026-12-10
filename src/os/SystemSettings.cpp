@@ -39,7 +39,8 @@ void SettingsStore::load(SystemSettings& out) {
   out.sleep_timeout_sec = prefs.getUShort("timeout_s", out.sleep_timeout_sec);
   out.font_size_preset  = prefs.getUChar("font_sz", out.font_size_preset);
   const uint8_t wp      = prefs.getUChar("wallpaper", static_cast<uint8_t>(out.sleep_wallpaper));
-  out.sleep_wallpaper   = (wp <= 2) ? static_cast<SleepWallpaperStyle>(wp) : SleepWallpaperStyle::Minimal;
+  out.sleep_wallpaper   = (wp <= 4) ? static_cast<SleepWallpaperStyle>(wp) : SleepWallpaperStyle::Minimal;
+  prefs.getString("wp_file", out.sleep_wallpaper_file, sizeof(out.sleep_wallpaper_file));
   prefs.getString("wifi_ssid", out.wifi_ssid, sizeof(out.wifi_ssid));
   prefs.getString("wifi_pass", out.wifi_pass, sizeof(out.wifi_pass));
   out.tz_offset_min     = prefs.getShort("tz_min", out.tz_offset_min);
@@ -63,6 +64,7 @@ void SettingsStore::save(const SystemSettings& s) {
   prefs.putUShort("timeout_s", s.sleep_timeout_sec);
   prefs.putUChar("font_sz", s.font_size_preset);
   prefs.putUChar("wallpaper", static_cast<uint8_t>(s.sleep_wallpaper));
+  prefs.putString("wp_file", s.sleep_wallpaper_file);
   prefs.putString("wifi_ssid", s.wifi_ssid);
   prefs.putString("wifi_pass", s.wifi_pass);
   prefs.putShort("tz_min", s.tz_offset_min);
@@ -84,6 +86,8 @@ const char* SettingsStore::wallpaperLabel(SleepWallpaperStyle style) {
   switch (style) {
     case SleepWallpaperStyle::Geometric: return "Geometric";
     case SleepWallpaperStyle::Blank:     return "Blank";
+    case SleepWallpaperStyle::Custom:    return "Custom";
+    case SleepWallpaperStyle::Random:    return "Random";
     case SleepWallpaperStyle::Minimal:
     default:                             return "Minimal";
   }
@@ -104,7 +108,7 @@ uint8_t SettingsStore::nextFontSizePreset(uint8_t current) {
 }
 
 SleepWallpaperStyle SettingsStore::nextWallpaperStyle(SleepWallpaperStyle current) {
-  const uint8_t next = (static_cast<uint8_t>(current) + 1) % 3;
+  const uint8_t next = (static_cast<uint8_t>(current) + 1) % 5;
   return static_cast<SleepWallpaperStyle>(next);
 }
 

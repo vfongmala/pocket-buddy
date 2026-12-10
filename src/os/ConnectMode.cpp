@@ -156,6 +156,7 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <button class="pill" onclick="openDir('/')">/ (root)</button>
       <button class="pill" onclick="openDir('/books')">/books</button>
       <button class="pill" onclick="openDir('/fonts')">/fonts</button>
+      <button class="pill" onclick="openDir('/wallpapers')">/wallpapers</button>
       <button class="pill" onclick="openDir('/apps')">/apps</button>
       <button class="pill" onclick="openDir('/data')">/data</button>
     </div>
@@ -170,6 +171,7 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
     <div id="fsList">Loading...</div>
     <div class="storage" id="fsStorage"></div>
+    <p class="hint">Tip: Images uploaded into <code>/wallpapers</code> are automatically resized to 480&times;800 for fast e-ink display (direct SD files must be &le; 2 MB).</p>
   </div>
 </section>
 
@@ -195,6 +197,8 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <option value="0">Minimal</option>
       <option value="1">Geometric</option>
       <option value="2">Blank</option>
+      <option value="3">Custom (SD /wallpapers/)</option>
+      <option value="4">Random (SD /wallpapers/)</option>
     </select>
     <label>Clock Format</label>
     <select id="setClk24h">
@@ -392,16 +396,40 @@ async function fsMkdir() {
   } catch (e) { log('Mkdir Error: ' + e.message); }
 }
 
+async function resizeWallpaperForSticky(file) {
+  const bmp = await createImageBitmap(file);
+  const tw = 480, th = 800;
+  const c = document.createElement('canvas');
+  c.width = tw; c.height = th;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, tw, th);
+  const scale = Math.max(tw / bmp.width, th / bmp.height);
+  const dw = bmp.width * scale, dh = bmp.height * scale;
+  ctx.drawImage(bmp, (tw - dw) / 2, (th - dh) / 2, dw, dh);
+  bmp.close();
+  const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.9));
+  const base = file.name.replace(/\.[^.]+$/, '');
+  return { blob, name: base + '.jpg' };
+}
+
 async function fsUploadFiles(fileList) {
   if (!fileList || !fileList.length) return;
   const files = Array.from(fileList);
   try {
     for (let i = 0; i < files.length; ++i) {
-      const f = files[i];
-      const dest = joinPath(curDir, f.name);
-      log(`Uploading (${i + 1}/${files.length}): ${dest}...`);
+      let f = files[i];
+      let uploadName = f.name;
+      if (curDir === '/wallpapers' && /\.(jpe?g|png|bmp|gif|webp)$/i.test(f.name)) {
+        log(`Resizing wallpaper ${f.name} to 480x800...`);
+        const resized = await resizeWallpaperForSticky(f);
+        f = resized.blob;
+        uploadName = resized.name;
+      }
+      const dest = joinPath(curDir, uploadName);
+      log(`Uploading (${i + 1}/${files.length}): ${dest} (${Math.round(f.size / 1024)} KB)...`);
       const fd = new FormData();
-      fd.append('file', f, f.name);
+      fd.append('file', f, uploadName);
       const res = await fetch('/api/upload?path=' + encodeURIComponent(dest), { method: 'POST', body: fd });
       if (!res.ok) throw new Error(await res.text());
     }
@@ -665,6 +693,12 @@ void drawConnectScreen(BoardHal& board,
 void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& registry) {
   if (!board.isSdMounted()) {
     board.mountSd();
+  }
+  if (board.isSdMounted()) {
+    board.prepareSdSpi();
+    if (!SD.exists("/wallpapers")) {
+      SD.mkdir("/wallpapers");
+    }
   }
 
   bool   isApMode  = true;
@@ -954,6 +988,7 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     doc["font_size_preset"]  = settings.font_size_preset;
     doc["sleep_timeout_sec"] = settings.sleep_timeout_sec;
     doc["sleep_wallpaper"]   = static_cast<uint8_t>(settings.sleep_wallpaper);
+    doc["sleep_wallpaper_file"] = settings.sleep_wallpaper_file;
     doc["tz_offset_min"]     = settings.tz_offset_min;
     doc["use_24h_clock"]     = settings.use_24h_clock;
     doc["wifi_ssid"]         = settings.wifi_ssid;
@@ -981,7 +1016,12 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     }
     if (doc["sleep_wallpaper"].is<int>()) {
       const int v = doc["sleep_wallpaper"].as<int>();
-      if (v >= 0 && v <= 2) settings.sleep_wallpaper = static_cast<SleepWallpaperStyle>(v);
+      if (v >= 0 && v <= 4) settings.sleep_wallpaper = static_cast<SleepWallpaperStyle>(v);
+    }
+    if (doc["sleep_wallpaper_file"].is<const char*>()) {
+      const char* wf = doc["sleep_wallpaper_file"].as<const char*>();
+      std::strncpy(settings.sleep_wallpaper_file, wf ? wf : "", sizeof(settings.sleep_wallpaper_file) - 1);
+      settings.sleep_wallpaper_file[sizeof(settings.sleep_wallpaper_file) - 1] = '\0';
     }
     if (doc["tz_offset_min"].is<int>()) {
       const int v = doc["tz_offset_min"].as<int>();

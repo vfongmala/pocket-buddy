@@ -24,6 +24,8 @@ enum class OsScreen : uint8_t {
   Launcher = 0,
   Settings,
   ClockSettings,
+  WallpaperSettings,
+  WallpaperPreview,
   DeviceInfo,
 };
 
@@ -35,6 +37,7 @@ struct RowHitBox {
 
 constexpr uint32_t kActivePollWindowMs = 2000;
 constexpr size_t   kMaxHitBoxes        = 16;
+constexpr size_t   kMaxWallpapers      = 8;
 
 SystemSettings g_settings;
 AppRegistry    g_registry;
@@ -46,6 +49,8 @@ int            g_last_clk_min  = -1;
 char           g_notice[72]    = {};
 RowHitBox      g_hit_boxes[kMaxHitBoxes];
 size_t         g_hit_box_count = 0;
+WallpaperEntry g_wallpapers[kMaxWallpapers];
+size_t         g_wallpaper_count = 0;
 
 void clearHitBoxes() {
   g_hit_box_count = 0;
@@ -407,6 +412,61 @@ void adjustRtcSeconds(BoardHal& board, int32_t deltaSec) {
   board.writeRtcUtc(now + deltaSec);
 }
 
+// --- Sleep Wallpaper Screen ---
+
+size_t wallpaperItemCount() {
+  return 2 + g_wallpaper_count + 1;  // Style, Preview, N files, Back
+}
+
+void drawWallpaperSettings(BoardHal& board) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, "Sleep Wallpaper");
+
+  int16_t y = 76;
+  const int16_t step = uiRowStep();
+  const int16_t lineStep = uiLineStep();
+
+  drawRow(board, y, "Style", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
+          g_selected_idx == 0, 0);
+  y += step;
+
+  drawRow(board, y, "Preview", "View", g_selected_idx == 1, 1);
+  y += step + 6;
+
+  gfx.setTextSize(uiTextSize());
+  gfx.setCursor(16, y);
+  gfx.print("SD /wallpapers/");
+  y += lineStep;
+
+  if (g_wallpaper_count == 0) {
+    const int16_t boxH = lineStep + 22;
+    gfx.drawRect(16, y, w - 32, boxH, kColorBlack);
+    gfx.setCursor(28, y + 11);
+    gfx.print(board.isSdMounted() ? "No images in /wallpapers/" : "No microSD card");
+    y += boxH + 12;
+  } else {
+    for (size_t i = 0; i < g_wallpaper_count; ++i) {
+      const size_t idx = 2 + i;
+      const bool isActive =
+          (g_settings.sleep_wallpaper == SleepWallpaperStyle::Custom) &&
+          (std::strcmp(g_settings.sleep_wallpaper_file, g_wallpapers[i].name) == 0);
+      drawRow(board, y, g_wallpapers[i].name, isActive ? "*" : "",
+              g_selected_idx == idx, idx);
+      y += step;
+    }
+    y += 4;
+  }
+
+  const size_t backIdx = 2 + g_wallpaper_count;
+  drawRow(board, y, "Back", "<", g_selected_idx == backIdx, backIdx);
+
+  drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
+}
+
 // --- Device Info Screen ---
 
 void drawDeviceInfo(BoardHal& board) {
@@ -490,18 +550,26 @@ void drawDeviceInfo(BoardHal& board) {
 
 void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
   switch (g_screen) {
-    case OsScreen::Settings:      drawSettings(board);      break;
-    case OsScreen::ClockSettings: drawClockSettings(board); break;
-    case OsScreen::DeviceInfo:    drawDeviceInfo(board);    break;
+    case OsScreen::Settings:          drawSettings(board);          break;
+    case OsScreen::ClockSettings:     drawClockSettings(board);     break;
+    case OsScreen::WallpaperSettings: drawWallpaperSettings(board); break;
+    case OsScreen::WallpaperPreview:
+      clearHitBoxes();
+      drawSleepWallpaper(board, g_settings.sleep_wallpaper,
+                         nullptr, g_settings.sleep_wallpaper_file,
+                         g_notice, sizeof(g_notice));
+      break;
+    case OsScreen::DeviceInfo:        drawDeviceInfo(board);        break;
     case OsScreen::Launcher:
-    default:                      drawLauncher(board);      break;
+    default:                          drawLauncher(board);          break;
   }
   board.refresh(forceFull);
 }
 
 void enterBaseOsSleep(BoardHal& board) {
   BootGuard::clearLastApp();
-  drawSleepWallpaper(board, g_settings.sleep_wallpaper);
+  drawSleepWallpaper(board, g_settings.sleep_wallpaper,
+                     nullptr, g_settings.sleep_wallpaper_file);
   board.refresh(true);
   Serial.println("[os] Entering deep sleep");
   Serial.flush();
@@ -599,8 +667,10 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           SettingsStore::save(g_settings);
           break;
         case 2:
-          g_settings.sleep_wallpaper = SettingsStore::nextWallpaperStyle(g_settings.sleep_wallpaper);
-          SettingsStore::save(g_settings);
+          g_wallpaper_count = listCustomWallpapers(board, g_wallpapers, kMaxWallpapers);
+          g_screen = OsScreen::WallpaperSettings;
+          g_selected_idx = 0;
+          forceFull = true;
           break;
         case 3:
           g_screen = OsScreen::ClockSettings;
@@ -673,6 +743,51 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
     return;
   }
 
+  if (g_screen == OsScreen::WallpaperSettings) {
+    const size_t total = wallpaperItemCount();
+    const size_t backIdx = 2 + g_wallpaper_count;
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (total - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % total;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::Settings;
+      g_selected_idx = 2;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      if (g_selected_idx == 0) {
+        g_settings.sleep_wallpaper = SettingsStore::nextWallpaperStyle(g_settings.sleep_wallpaper);
+        SettingsStore::save(g_settings);
+        renderCurrentScreen(board, false);
+      } else if (g_selected_idx == 1) {
+        g_screen = OsScreen::WallpaperPreview;
+        renderCurrentScreen(board, true);
+      } else if (g_selected_idx >= 2 && g_selected_idx < backIdx) {
+        const size_t wpIdx = g_selected_idx - 2;
+        std::strncpy(g_settings.sleep_wallpaper_file, g_wallpapers[wpIdx].name,
+                     sizeof(g_settings.sleep_wallpaper_file) - 1);
+        g_settings.sleep_wallpaper_file[sizeof(g_settings.sleep_wallpaper_file) - 1] = '\0';
+        g_settings.sleep_wallpaper = SleepWallpaperStyle::Custom;
+        SettingsStore::save(g_settings);
+        renderCurrentScreen(board, false);
+      } else {
+        g_screen = OsScreen::Settings;
+        g_selected_idx = 2;
+        renderCurrentScreen(board, true);
+      }
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::WallpaperPreview) {
+    g_screen = OsScreen::WallpaperSettings;
+    g_selected_idx = 1;
+    renderCurrentScreen(board, true);
+    return;
+  }
+
   if (g_screen == OsScreen::DeviceInfo) {
     if (ev == LogicalEvent::Confirm || ev == LogicalEvent::Back) {
       g_screen = OsScreen::Launcher;
@@ -691,7 +806,7 @@ void handleTouch(BoardHal& board, const TouchEvent& tev) {
   }
 
   if (tev.gesture == TouchGesture::Tap) {
-    if (g_screen == OsScreen::DeviceInfo) {
+    if (g_screen == OsScreen::DeviceInfo || g_screen == OsScreen::WallpaperPreview) {
       handleEvent(board, LogicalEvent::Back);
       return;
     }
