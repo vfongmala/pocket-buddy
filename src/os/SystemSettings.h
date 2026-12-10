@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+
+#include "board_hal.h"
 
 namespace pocketbuddy {
 
@@ -16,6 +19,8 @@ struct SystemSettings {
   SleepWallpaperStyle sleep_wallpaper   = SleepWallpaperStyle::Minimal;
   char                wifi_ssid[33]     = {};
   char                wifi_pass[65]     = {};
+  int16_t             tz_offset_min     = 0;     // Minutes from UTC (e.g. +660 = UTC+11:00)
+  bool                use_24h_clock     = true;
 };
 
 class SettingsStore {
@@ -28,6 +33,13 @@ class SettingsStore {
   static uint16_t    nextTimeoutPreset(uint16_t current);
   static uint8_t     nextFontSizePreset(uint8_t current);
   static SleepWallpaperStyle nextWallpaperStyle(SleepWallpaperStyle current);
+  static int16_t     nextTimezonePreset(int16_t current);
+  static void        formatTimezoneLabel(int16_t offsetMin, char* buf, size_t len);
+  static void        applyTimezone(int16_t offsetMin);
+  static bool        isClockValid();
+  static bool        formatLocalTime(const SystemSettings& s, char* buf, size_t len);
+  static bool        formatLocalDateTime(const SystemSettings& s, char* buf, size_t len);
+  static bool        syncTimeViaNtp(BoardHal& board, const SystemSettings& s, uint32_t timeoutMs = 8000);
 };
 
 // RTC-backed auto-resume and crash-loop guard (survives deep sleep, cleared on cold power loss).

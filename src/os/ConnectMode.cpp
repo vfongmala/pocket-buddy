@@ -196,7 +196,15 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <option value="1">Geometric</option>
       <option value="2">Blank</option>
     </select>
-    <button onclick="saveSettings()">Save Settings</button>
+    <label>Clock Format</label>
+    <select id="setClk24h">
+      <option value="1">24-hour (17:30)</option>
+      <option value="0">12-hour (5:30p)</option>
+    </select>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button onclick="saveSettings()">Save Settings</button>
+      <button class="ghost" onclick="syncBrowserTime()">Sync Clock &amp; Timezone from Browser</button>
+    </div>
   </div>
   <div class="card">
     <h2>Home Wi-Fi (optional)</h2>
@@ -286,6 +294,9 @@ async function refresh() {
   document.getElementById('setFontSz').value = String(st.font_size_preset);
   document.getElementById('setTimeout').value = String(st.sleep_timeout_sec);
   document.getElementById('setWallpaper').value = String(st.sleep_wallpaper);
+  if (typeof st.use_24h_clock === 'boolean') {
+    document.getElementById('setClk24h').value = st.use_24h_clock ? '1' : '0';
+  }
   if (st.wifi_ssid) document.getElementById('ssid').value = st.wifi_ssid;
 
   try {
@@ -464,12 +475,26 @@ async function saveSettings() {
     const body = {
       font_size_preset: Number(document.getElementById('setFontSz').value),
       sleep_timeout_sec: Number(document.getElementById('setTimeout').value),
-      sleep_wallpaper: Number(document.getElementById('setWallpaper').value)
+      sleep_wallpaper: Number(document.getElementById('setWallpaper').value),
+      use_24h_clock: document.getElementById('setClk24h').value === '1'
     };
     const res = await fetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
+    });
+    log(await res.text());
+  } catch (e) { log('Error: ' + e.message); }
+}
+
+async function syncBrowserTime() {
+  try {
+    const utc_epoch = Math.floor(Date.now() / 1000);
+    const tz_offset_min = -new Date().getTimezoneOffset();
+    const res = await fetch('/api/time', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ utc_epoch, tz_offset_min })
     });
     log(await res.text());
   } catch (e) { log('Error: ' + e.message); }
@@ -664,6 +689,7 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
       showUrlQr = true;
       std::strncpy(ssid, settings.wifi_ssid, sizeof(ssid) - 1);
       ipStr = WiFi.localIP().toString();
+      SettingsStore::syncTimeViaNtp(board, settings, 4000);
     } else {
       WiFi.disconnect(true);
     }
@@ -928,6 +954,8 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     doc["font_size_preset"]  = settings.font_size_preset;
     doc["sleep_timeout_sec"] = settings.sleep_timeout_sec;
     doc["sleep_wallpaper"]   = static_cast<uint8_t>(settings.sleep_wallpaper);
+    doc["tz_offset_min"]     = settings.tz_offset_min;
+    doc["use_24h_clock"]     = settings.use_24h_clock;
     doc["wifi_ssid"]         = settings.wifi_ssid;
     doc["wifi_configured"]   = (settings.wifi_ssid[0] != '\0');
     String out;
@@ -955,11 +983,44 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
       const int v = doc["sleep_wallpaper"].as<int>();
       if (v >= 0 && v <= 2) settings.sleep_wallpaper = static_cast<SleepWallpaperStyle>(v);
     }
+    if (doc["tz_offset_min"].is<int>()) {
+      const int v = doc["tz_offset_min"].as<int>();
+      if (v >= -720 && v <= 840) settings.tz_offset_min = static_cast<int16_t>(v);
+    }
+    if (doc["use_24h_clock"].is<bool>()) {
+      settings.use_24h_clock = doc["use_24h_clock"].as<bool>();
+    }
     SettingsStore::save(settings);
     AppRuntime::syncSettings(settings);
     std::snprintf(lastStatus, sizeof(lastStatus), "Settings saved");
     needsUiUpdate = true;
     server.send(200, "text/plain", "Settings saved!");
+  });
+
+  server.on("/api/time", HTTP_POST, [&]() {
+    JsonDocument doc;
+    if (deserializeJson(doc, server.arg("plain"))) {
+      server.send(400, "text/plain", "Invalid JSON");
+      return;
+    }
+    if (!doc["utc_epoch"].is<long long>()) {
+      server.send(400, "text/plain", "Missing utc_epoch");
+      return;
+    }
+    const time_t utc = static_cast<time_t>(doc["utc_epoch"].as<long long>());
+    if (doc["tz_offset_min"].is<int>()) {
+      const int tz = doc["tz_offset_min"].as<int>();
+      if (tz >= -720 && tz <= 840) {
+        settings.tz_offset_min = static_cast<int16_t>(tz);
+        SettingsStore::save(settings);
+      }
+    }
+    board.writeRtcUtc(utc);
+    char dt[32];
+    SettingsStore::formatLocalDateTime(settings, dt, sizeof(dt));
+    std::snprintf(lastStatus, sizeof(lastStatus), "Clock: %s", dt);
+    needsUiUpdate = true;
+    server.send(200, "text/plain", String("Clock synced: ") + dt);
   });
 
   // --- Apps API ---
@@ -1323,6 +1384,19 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
       board.refresh(false);
     } else if (ev == LogicalEvent::Confirm || ev == LogicalEvent::Back) {
       break;
+    }
+
+    TouchEvent tev{};
+    if (board.pollTouch(tev)) {
+      if (tev.gesture == TouchGesture::SwipeRight ||
+          (tev.gesture == TouchGesture::Tap && tev.y >= static_cast<int16_t>(board.screenHeight()) - 96)) {
+        break;
+      } else if (isApMode && tev.gesture == TouchGesture::Tap) {
+        showUrlQr = !showUrlQr;
+        drawConnectScreen(board, isApMode, showUrlQr, ssid, kApPassword,
+                          ipStr.c_str(), lastStatus);
+        board.refresh(false);
+      }
     }
     delay(2);
   }

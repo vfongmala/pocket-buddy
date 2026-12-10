@@ -23,8 +23,13 @@ class StickyBoard final : public BoardHal {
   uint8_t       maxPartialBeforeFull() const override { return kMaxPartialBeforeFull; }
 
   LogicalEvent     pollEvent() override;
+  bool             pollTouch(TouchEvent& out) override;
+  bool             isTouchReady() const override { return touch_addr_ != 0; }
   BatteryInfo      readBattery() override;
   TempHumidityInfo readTempHumidity() override;
+  bool             isRtcReady() const override { return rtc_ready_; }
+  bool             readRtcUtc(time_t& outUtc) override;
+  bool             writeRtcUtc(time_t utc) override;
 
   void   prepareSdSpi() override;
   bool   mountSd() override;
@@ -44,6 +49,9 @@ class StickyBoard final : public BoardHal {
   static constexpr uint32_t kBackHoldMs           = 600;
   static constexpr uint32_t kSleepHoldMs          = 1200;
   static constexpr uint32_t kPowerOffHoldMs       = 3000;
+  static constexpr int16_t  kTouchTapSlopPx       = 28;
+  static constexpr int16_t  kTouchSwipeMinPx      = 48;
+  static constexpr uint32_t kTouchLongPressMs     = 550;
 
   struct ButtonTracker {
     int8_t            pin              = -1;
@@ -57,6 +65,10 @@ class StickyBoard final : public BoardHal {
 
   void deselectAllSpi();
   void attachButtonInterrupts();
+  void initTouch();
+  void initRtc();
+  bool gt911ReadReg(uint16_t reg, uint8_t* buf, uint8_t len);
+  void gt911ClearStatus();
   bool readBq27220Reg16(uint8_t reg, uint16_t& out);
   bool anyButtonPressed() const;
   bool anyButtonLatched() const;
@@ -72,6 +84,16 @@ class StickyBoard final : public BoardHal {
   bool       has_done_full_refresh_ = false;
   bool       sd_mounted_            = false;
   bool       i2c_sensors_ready_     = false;
+  bool       rtc_ready_             = false;
+  uint8_t    touch_addr_            = 0;
+  bool       touch_pressed_         = false;
+  bool       touch_moved_           = false;
+  bool       touch_long_fired_      = false;
+  uint32_t   touch_down_ms_         = 0;
+  int16_t    touch_down_x_          = 0;
+  int16_t    touch_down_y_          = 0;
+  int16_t    touch_last_x_          = 0;
+  int16_t    touch_last_y_          = 0;
 };
 
 }  // namespace pocketbuddy

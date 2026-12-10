@@ -3,6 +3,7 @@
 #include <Adafruit_GFX.h>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 
 namespace pocketbuddy {
 
@@ -80,6 +81,24 @@ struct SdFileEntry {
   bool     is_dir     = false;
 };
 
+enum class TouchGesture : uint8_t {
+  None = 0,
+  Tap,
+  LongPress,
+  SwipeLeft,
+  SwipeRight,
+  SwipeUp,
+  SwipeDown,
+};
+
+struct TouchEvent {
+  TouchGesture gesture = TouchGesture::None;
+  int16_t      x       = 0;
+  int16_t      y       = 0;
+  int16_t      start_x = 0;
+  int16_t      start_y = 0;
+};
+
 // Portable hardware abstraction implemented once per supported ESP32 board.
 class BoardHal {
  public:
@@ -101,10 +120,24 @@ class BoardHal {
 
   // Input
   virtual LogicalEvent pollEvent() = 0;
+  virtual bool         pollTouch(TouchEvent& out) {
+    out = TouchEvent{};
+    return false;
+  }
+  virtual bool         isTouchReady() const { return false; }
 
-  // Battery & Sensors
+  // Battery, Sensors & RTC
   virtual BatteryInfo      readBattery() = 0;
   virtual TempHumidityInfo readTempHumidity() = 0;
+  virtual bool             isRtcReady() const { return false; }
+  virtual bool             readRtcUtc(time_t& outUtc) {
+    (void)outUtc;
+    return false;
+  }
+  virtual bool             writeRtcUtc(time_t utc) {
+    (void)utc;
+    return false;
+  }
 
   // Storage (microSD)
   virtual void   prepareSdSpi() = 0;

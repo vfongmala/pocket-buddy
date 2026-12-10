@@ -4,10 +4,13 @@
 #include <SD.h>
 #include <SPI.h>
 #include <Wire.h>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <driver/gpio.h>
 #include <esp_sleep.h>
 #include <esp_timer.h>
+#include <sys/time.h>
 
 #include "pins.h"
 
@@ -19,6 +22,44 @@ constexpr uint8_t kBq27220VoltageReg = 0x08;  // mV (u16 LE)
 constexpr uint8_t kBq27220CurrentReg = 0x0C;  // mA (i16 LE)
 constexpr uint8_t kBq27220SocReg     = 0x2C;  // %  (u16 LE)
 constexpr uint8_t kSht40MeasureHigh  = 0xFD;  // High-precision temp/humidity
+
+constexpr uint8_t  kPcf8563Ctrl1Reg   = 0x00;
+constexpr uint8_t  kPcf8563TimeReg    = 0x02;
+constexpr uint8_t  kPcf8563ClkoutReg  = 0x0D;
+constexpr uint8_t  kPcf8563VlFlag     = 0x80;
+constexpr uint8_t  kGt911AltAddr      = 0x14;
+constexpr uint16_t kGt911StatusReg    = 0x814E;
+constexpr uint16_t kGt911PointsReg    = 0x8150;
+constexpr time_t   kMinValidUtc       = 1704067200;  // 2024-01-01 00:00:00 UTC
+
+uint8_t bcdToDec(uint8_t v) {
+  return static_cast<uint8_t>((v >> 4) * 10u + (v & 0x0Fu));
+}
+
+uint8_t decToBcd(uint8_t v) {
+  return static_cast<uint8_t>(((v / 10u) << 4) | (v % 10u));
+}
+
+int64_t daysFromCivil(int y, unsigned m, unsigned d) {
+  y -= (m <= 2);
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+const char* gestureName(TouchGesture g) {
+  switch (g) {
+    case TouchGesture::Tap:        return "TAP";
+    case TouchGesture::LongPress:  return "LONG_PRESS";
+    case TouchGesture::SwipeLeft:  return "SWIPE_LEFT";
+    case TouchGesture::SwipeRight: return "SWIPE_RIGHT";
+    case TouchGesture::SwipeUp:    return "SWIPE_UP";
+    case TouchGesture::SwipeDown:  return "SWIPE_DOWN";
+    default:                       return "NONE";
+  }
+}
 
 uint8_t sht40Crc8(uint8_t b0, uint8_t b1) {
   uint8_t crc = 0xFF;
@@ -122,6 +163,7 @@ bool StickyBoard::init() {
   releaseGpioHold(StickyPins::SD_PWR_EN);
   releaseGpioHold(StickyPins::EPD_CS);
   releaseGpioHold(StickyPins::SD_CS);
+  releaseGpioHold(StickyPins::TOUCH_EN);
 
   // 2. Buttons & charge status inputs (active-LOW with 10K external pull-ups).
   pinMode(StickyPins::BTN_OK_PWR, INPUT_PULLUP);
@@ -150,7 +192,14 @@ bool StickyBoard::init() {
   clearBuffer();
 
   // 5. Initialise sensor I2C bus (Wire1: BQ27220, PCF8563, SHT40, LSM6DS3TR-C).
-  i2c_sensors_ready_ = Wire1.begin(StickyPins::SENSOR_SDA, StickyPins::SENSOR_SCL, 400000);
+  i2c_sensors_ready_ = Wire1.begin(StickyPins::SENSOR_SDA, StickyPins::SENSOR_SCL, 100000);
+  if (i2c_sensors_ready_) {
+    Wire1.setTimeOut(20);
+  }
+  initRtc();
+
+  // 6. Initialise GT911 capacitive touchscreen on I2C0 (Wire).
+  initTouch();
 
   return true;
 }
@@ -284,6 +333,306 @@ LogicalEvent StickyBoard::pollEvent() {
   return LogicalEvent::None;
 }
 
+void StickyBoard::initTouch() {
+  pinMode(StickyPins::TOUCH_EN, OUTPUT);
+  digitalWrite(StickyPins::TOUCH_EN, HIGH);
+  delay(50);
+
+  Wire.begin(StickyPins::TOUCH_SDA, StickyPins::TOUCH_SCL, 400000);
+  Wire.setTimeOut(10);
+
+  auto resetWithIntLevel = [](uint8_t level) {
+    pinMode(StickyPins::TOUCH_INT, OUTPUT);
+    pinMode(StickyPins::TOUCH_RST, OUTPUT);
+    digitalWrite(StickyPins::TOUCH_RST, LOW);
+    digitalWrite(StickyPins::TOUCH_INT, level);
+    delay(10);
+    digitalWrite(StickyPins::TOUCH_RST, HIGH);
+    delay(10);
+    digitalWrite(StickyPins::TOUCH_INT, level);
+    delay(50);
+    pinMode(StickyPins::TOUCH_INT, INPUT);
+    delay(50);
+  };
+
+  auto probeCandidates = [&]() -> bool {
+    const uint8_t candidates[2] = {StickyPins::TOUCH_ADDR, kGt911AltAddr};
+    for (uint8_t addr : candidates) {
+      Wire.beginTransmission(addr);
+      if (Wire.endTransmission() == 0) {
+        touch_addr_ = addr;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  touch_addr_ = 0;
+  resetWithIntLevel(LOW);
+  if (!probeCandidates()) {
+    resetWithIntLevel(HIGH);
+    probeCandidates();
+  }
+
+  if (touch_addr_ != 0) {
+    gt911ClearStatus();
+    Serial.printf("[touch] GT911 ready at 0x%02X\n", touch_addr_);
+  } else {
+    Serial.println("[touch] GT911 not detected");
+  }
+}
+
+bool StickyBoard::gt911ReadReg(uint16_t reg, uint8_t* buf, uint8_t len) {
+  if (touch_addr_ == 0) {
+    return false;
+  }
+  Wire.beginTransmission(touch_addr_);
+  Wire.write(static_cast<uint8_t>(reg >> 8));
+  Wire.write(static_cast<uint8_t>(reg & 0xFF));
+  if (Wire.endTransmission(true) != 0) {
+    return false;
+  }
+  const uint8_t got = Wire.requestFrom(touch_addr_, len, static_cast<uint8_t>(true));
+  if (got != len) {
+    while (Wire.available()) Wire.read();
+    return false;
+  }
+  for (uint8_t i = 0; i < len; ++i) {
+    buf[i] = Wire.read();
+  }
+  return true;
+}
+
+void StickyBoard::gt911ClearStatus() {
+  if (touch_addr_ == 0) {
+    return;
+  }
+  Wire.beginTransmission(touch_addr_);
+  Wire.write(static_cast<uint8_t>(kGt911StatusReg >> 8));
+  Wire.write(static_cast<uint8_t>(kGt911StatusReg & 0xFF));
+  Wire.write(static_cast<uint8_t>(0x00));
+  Wire.endTransmission();
+}
+
+bool StickyBoard::pollTouch(TouchEvent& out) {
+  out = TouchEvent{};
+  if (touch_addr_ == 0) {
+    return false;
+  }
+
+  const uint32_t now = millis();
+  uint8_t status = 0;
+  if (!gt911ReadReg(kGt911StatusReg, &status, 1)) {
+    return false;
+  }
+
+  // Fire long-press while finger is still held motionless (no new frames arrive).
+  if (touch_pressed_ && !touch_long_fired_ && !touch_moved_ &&
+      (now - touch_down_ms_) >= kTouchLongPressMs) {
+    touch_long_fired_ = true;
+    out.gesture = TouchGesture::LongPress;
+    out.x       = touch_last_x_;
+    out.y       = touch_last_y_;
+    out.start_x = touch_down_x_;
+    out.start_y = touch_down_y_;
+    Serial.printf("[touch] %s (%d,%d)\n", gestureName(out.gesture), out.x, out.y);
+    return true;
+  }
+
+  if ((status & 0x80u) == 0) {
+    return false;  // Buffer not ready
+  }
+
+  const uint8_t count = status & 0x0Fu;
+  if (count > 0) {
+    uint8_t raw[8] = {};
+    const bool ok = gt911ReadReg(kGt911PointsReg, raw, sizeof(raw));
+    gt911ClearStatus();
+    if (!ok) {
+      return false;
+    }
+
+    // Sticky's GT911 reports coordinates starting at byte 0 (no track-id):
+    // rawX in 0..479, rawY in 0..799. Portrait rotation=3 maps x=rawX, y=799-rawY.
+    const uint16_t rawX = static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8);
+    const uint16_t rawY = static_cast<uint16_t>(raw[2]) | (static_cast<uint16_t>(raw[3]) << 8);
+    const int16_t maxX  = static_cast<int16_t>(screenWidth()) - 1;
+    const int16_t maxY  = static_cast<int16_t>(screenHeight()) - 1;
+    int16_t lx = static_cast<int16_t>(rawX);
+    int16_t ly = static_cast<int16_t>(maxY - static_cast<int16_t>(rawY));
+    if (lx < 0) lx = 0;
+    if (lx > maxX) lx = maxX;
+    if (ly < 0) ly = 0;
+    if (ly > maxY) ly = maxY;
+
+    if (!touch_pressed_) {
+      touch_pressed_    = true;
+      touch_moved_      = false;
+      touch_long_fired_ = false;
+      touch_down_ms_    = now;
+      touch_down_x_     = lx;
+      touch_down_y_     = ly;
+    }
+    touch_last_x_ = lx;
+    touch_last_y_ = ly;
+
+    const int16_t dx = lx - touch_down_x_;
+    const int16_t dy = ly - touch_down_y_;
+    if (std::abs(dx) > kTouchTapSlopPx || std::abs(dy) > kTouchTapSlopPx || count > 1) {
+      touch_moved_ = true;
+    }
+    return false;
+  }
+
+  gt911ClearStatus();
+  if (!touch_pressed_) {
+    return false;
+  }
+
+  touch_pressed_ = false;
+  if (touch_long_fired_) {
+    return false;
+  }
+
+  const int16_t dx = touch_last_x_ - touch_down_x_;
+  const int16_t dy = touch_last_y_ - touch_down_y_;
+  out.x       = touch_last_x_;
+  out.y       = touch_last_y_;
+  out.start_x = touch_down_x_;
+  out.start_y = touch_down_y_;
+
+  if (std::abs(dx) >= kTouchSwipeMinPx || std::abs(dy) >= kTouchSwipeMinPx) {
+    if (std::abs(dx) >= std::abs(dy)) {
+      out.gesture = (dx > 0) ? TouchGesture::SwipeRight : TouchGesture::SwipeLeft;
+    } else {
+      out.gesture = (dy > 0) ? TouchGesture::SwipeDown : TouchGesture::SwipeUp;
+    }
+  } else if (!touch_moved_) {
+    out.gesture = TouchGesture::Tap;
+    out.x       = touch_down_x_;
+    out.y       = touch_down_y_;
+  } else {
+    return false;
+  }
+
+  Serial.printf("[touch] %s (%d,%d)->(%d,%d)\n",
+                gestureName(out.gesture), out.start_x, out.start_y, out.x, out.y);
+  return true;
+}
+
+void StickyBoard::initRtc() {
+  rtc_ready_ = false;
+  if (!i2c_sensors_ready_) {
+    return;
+  }
+
+  Wire1.beginTransmission(StickyPins::ADDR_RTC);
+  Wire1.write(kPcf8563Ctrl1Reg);
+  if (Wire1.endTransmission(true) != 0) {
+    Serial.println("[rtc] PCF8563 not detected");
+    return;
+  }
+  if (Wire1.requestFrom(StickyPins::ADDR_RTC, static_cast<uint8_t>(1)) != 1) {
+    Serial.println("[rtc] PCF8563 read failed");
+    return;
+  }
+  (void)Wire1.read();
+
+  // Disable unused 32 kHz CLKOUT to save power.
+  Wire1.beginTransmission(StickyPins::ADDR_RTC);
+  Wire1.write(kPcf8563ClkoutReg);
+  Wire1.write(static_cast<uint8_t>(0x00));
+  Wire1.endTransmission();
+
+  rtc_ready_ = true;
+
+  time_t utc = 0;
+  if (readRtcUtc(utc) && utc >= kMinValidUtc) {
+    struct timeval tv{};
+    tv.tv_sec  = utc;
+    tv.tv_usec = 0;
+    settimeofday(&tv, nullptr);
+    Serial.printf("[rtc] PCF8563 ready, seeded UTC=%ld\n", static_cast<long>(utc));
+  } else {
+    Serial.println("[rtc] PCF8563 ready (time unset)");
+  }
+}
+
+bool StickyBoard::readRtcUtc(time_t& outUtc) {
+  if (!rtc_ready_ || !i2c_sensors_ready_) {
+    return false;
+  }
+
+  Wire1.beginTransmission(StickyPins::ADDR_RTC);
+  Wire1.write(kPcf8563TimeReg);
+  if (Wire1.endTransmission(true) != 0) {
+    return false;
+  }
+  if (Wire1.requestFrom(StickyPins::ADDR_RTC, static_cast<uint8_t>(7)) != 7) {
+    return false;
+  }
+
+  uint8_t raw[7] = {};
+  for (uint8_t i = 0; i < 7; ++i) {
+    raw[i] = Wire1.read();
+  }
+  if (raw[0] & kPcf8563VlFlag) {
+    return false;  // Voltage-low / oscillator stopped -> time not trustworthy
+  }
+
+  const uint8_t  sec   = bcdToDec(raw[0] & 0x7Fu);
+  const uint8_t  min   = bcdToDec(raw[1] & 0x7Fu);
+  const uint8_t  hour  = bcdToDec(raw[2] & 0x3Fu);
+  const uint8_t  day   = bcdToDec(raw[3] & 0x3Fu);
+  const uint8_t  month = bcdToDec(raw[5] & 0x1Fu);
+  const uint8_t  yy    = bcdToDec(raw[6]);
+  const uint16_t year  = (raw[5] & 0x80u) ? static_cast<uint16_t>(1900 + yy)
+                                          : static_cast<uint16_t>(2000 + yy);
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59) {
+    return false;
+  }
+
+  const int64_t days = daysFromCivil(year, month, day);
+  outUtc = static_cast<time_t>(days * 86400LL +
+                               static_cast<int64_t>(hour) * 3600LL +
+                               static_cast<int64_t>(min) * 60LL +
+                               static_cast<int64_t>(sec));
+  return true;
+}
+
+bool StickyBoard::writeRtcUtc(time_t utc) {
+  if (utc < kMinValidUtc) {
+    return false;
+  }
+
+  // Always update ESP32 system clock as well.
+  struct timeval tv{};
+  tv.tv_sec  = utc;
+  tv.tv_usec = 0;
+  settimeofday(&tv, nullptr);
+
+  if (!rtc_ready_ || !i2c_sensors_ready_) {
+    return false;
+  }
+
+  struct tm t{};
+  gmtime_r(&utc, &t);
+  const int year = t.tm_year + 1900;
+  const uint8_t centuryBit = (year < 2000) ? 0x80u : 0x00u;
+
+  Wire1.beginTransmission(StickyPins::ADDR_RTC);
+  Wire1.write(kPcf8563TimeReg);
+  Wire1.write(decToBcd(static_cast<uint8_t>(t.tm_sec)));  // Bit 7 = 0 clears VL flag
+  Wire1.write(decToBcd(static_cast<uint8_t>(t.tm_min)));
+  Wire1.write(decToBcd(static_cast<uint8_t>(t.tm_hour)));
+  Wire1.write(decToBcd(static_cast<uint8_t>(t.tm_mday)));
+  Wire1.write(decToBcd(static_cast<uint8_t>(t.tm_wday)));
+  Wire1.write(static_cast<uint8_t>(decToBcd(static_cast<uint8_t>(t.tm_mon + 1)) | centuryBit));
+  Wire1.write(decToBcd(static_cast<uint8_t>(year % 100)));
+  return Wire1.endTransmission() == 0;
+}
+
 bool StickyBoard::readBq27220Reg16(uint8_t reg, uint16_t& out) {
   if (!i2c_sensors_ready_) {
     return false;
@@ -291,7 +640,7 @@ bool StickyBoard::readBq27220Reg16(uint8_t reg, uint16_t& out) {
 
   Wire1.beginTransmission(StickyPins::ADDR_GAUGE);
   Wire1.write(reg);
-  if (Wire1.endTransmission(false) != 0) {
+  if (Wire1.endTransmission(true) != 0) {
     return false;
   }
 
@@ -433,8 +782,8 @@ size_t StickyBoard::listSdRoot(SdFileEntry* out, size_t maxEntries) {
 }
 
 void StickyBoard::enterLightSleep(uint32_t maxMs) {
-  // Do not sleep while a button is physically held or an interrupt click is pending.
-  if (anyButtonPressed() || anyButtonLatched()) {
+  // Do not sleep while a button or touch is held, or an interrupt click is pending.
+  if (anyButtonPressed() || anyButtonLatched() || touch_pressed_) {
     delay(10);
     return;
   }
@@ -442,12 +791,18 @@ void StickyBoard::enterLightSleep(uint32_t maxMs) {
   gpio_wakeup_enable(static_cast<gpio_num_t>(StickyPins::BTN_OK_PWR), GPIO_INTR_LOW_LEVEL);
   gpio_wakeup_enable(static_cast<gpio_num_t>(StickyPins::BTN_UP), GPIO_INTR_LOW_LEVEL);
   gpio_wakeup_enable(static_cast<gpio_num_t>(StickyPins::BTN_DOWN), GPIO_INTR_LOW_LEVEL);
+  if (touch_addr_ != 0 && maxMs > 150) {
+    maxMs = 150;
+  }
   esp_sleep_enable_gpio_wakeup();
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(maxMs) * 1000ULL);
 
   esp_light_sleep_start();
 
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  gpio_wakeup_disable(static_cast<gpio_num_t>(StickyPins::BTN_OK_PWR));
+  gpio_wakeup_disable(static_cast<gpio_num_t>(StickyPins::BTN_UP));
+  gpio_wakeup_disable(static_cast<gpio_num_t>(StickyPins::BTN_DOWN));
   // Restore falling-edge ISRs after light-sleep GPIO_INTR_LOW_LEVEL override.
   attachButtonInterrupts();
 }
@@ -462,10 +817,21 @@ void StickyBoard::enterDeepSleep() {
   display_.hibernate();
   digitalWrite(StickyPins::EPD_PWR_EN, LOW);
 
-  // Keep battery power rails latched and charger enabled during deep sleep.
+  // Release touch I2C & control pins before cutting TOUCH_EN to avoid back-powering GT911.
+  if (touch_addr_ != 0) {
+    Wire.end();
+    pinMode(StickyPins::TOUCH_SDA, INPUT);
+    pinMode(StickyPins::TOUCH_SCL, INPUT);
+    pinMode(StickyPins::TOUCH_INT, INPUT);
+    pinMode(StickyPins::TOUCH_RST, INPUT);
+  }
+  digitalWrite(StickyPins::TOUCH_EN, LOW);
+
+  // Keep battery power rails latched, charger enabled, and touch rail off during deep sleep.
   gpio_hold_en(static_cast<gpio_num_t>(StickyPins::PWR_HOLD));
   gpio_hold_en(static_cast<gpio_num_t>(StickyPins::PWR_LOCK));
   gpio_hold_en(static_cast<gpio_num_t>(StickyPins::CHG_ENABLE));
+  gpio_hold_en(static_cast<gpio_num_t>(StickyPins::TOUCH_EN));
   gpio_deep_sleep_hold_en();
 
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
@@ -477,6 +843,7 @@ void StickyBoard::powerOff() {
   unmountSd();
   display_.hibernate();
   digitalWrite(StickyPins::EPD_PWR_EN, LOW);
+  digitalWrite(StickyPins::TOUCH_EN, LOW);
 
   gpio_deep_sleep_hold_dis();
   releaseGpioHold(StickyPins::PWR_HOLD);

@@ -168,6 +168,58 @@ PbEvent api_poll_event(void) {
   return toPbEvent(ev);
 }
 
+bool api_poll_touch(PbTouchEvent* out) {
+  if (out == nullptr || g_board == nullptr) {
+    return false;
+  }
+  TouchEvent ev{};
+  if (!g_board->pollTouch(ev)) {
+    out->gesture = PB_TOUCH_NONE;
+    return false;
+  }
+  g_app_idle_ms = millis();
+  out->gesture  = static_cast<PbTouchGesture>(ev.gesture);
+  out->x        = ev.x;
+  out->y        = ev.y;
+  out->start_x  = ev.start_x;
+  out->start_y  = ev.start_y;
+  return true;
+}
+
+int64_t api_get_unix_time(void) {
+  if (!SettingsStore::isClockValid()) {
+    return 0;
+  }
+  return static_cast<int64_t>(time(nullptr));
+}
+
+bool api_get_local_time(PbDateTime* out) {
+  if (out == nullptr) {
+    return false;
+  }
+  std::memset(out, 0, sizeof(*out));
+  if (g_settings != nullptr) {
+    out->tz_offset_min = g_settings->tz_offset_min;
+    out->use_24h       = g_settings->use_24h_clock;
+  }
+  if (!SettingsStore::isClockValid()) {
+    out->valid = false;
+    return false;
+  }
+  const time_t now = time(nullptr);
+  struct tm t{};
+  localtime_r(&now, &t);
+  out->year    = static_cast<uint16_t>(t.tm_year + 1900);
+  out->month   = static_cast<uint8_t>(t.tm_mon + 1);
+  out->day     = static_cast<uint8_t>(t.tm_mday);
+  out->hour    = static_cast<uint8_t>(t.tm_hour);
+  out->minute  = static_cast<uint8_t>(t.tm_min);
+  out->second  = static_cast<uint8_t>(t.tm_sec);
+  out->weekday = static_cast<uint8_t>(t.tm_wday);
+  out->valid   = true;
+  return true;
+}
+
 PbEvent api_wait_event(uint32_t timeout_ms) {
   if (g_board == nullptr) {
     return PB_EVENT_NONE;
@@ -571,6 +623,9 @@ bool api_net_connect_wifi(uint32_t timeout_ms) {
   const bool ok = (WiFi.status() == WL_CONNECTED);
   if (ok) {
     Serial.printf("[net] Connected: %s\n", WiFi.localIP().toString().c_str());
+    if (g_board != nullptr && g_settings != nullptr && !SettingsStore::isClockValid()) {
+      SettingsStore::syncTimeViaNtp(*g_board, *g_settings, 3000);
+    }
   } else {
     Serial.println("[net] Wi-Fi connect timed out");
     WiFi.disconnect(true);
@@ -976,9 +1031,12 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
   g_host_api.zip = &g_zip_api;
   g_host_api.net = &g_net_api;
 
-  g_host_api.dir_open  = api_dir_open;
-  g_host_api.dir_next  = api_dir_next;
-  g_host_api.dir_close = api_dir_close;
+  g_host_api.dir_open       = api_dir_open;
+  g_host_api.dir_next       = api_dir_next;
+  g_host_api.dir_close      = api_dir_close;
+  g_host_api.poll_touch     = api_poll_touch;
+  g_host_api.get_unix_time  = api_get_unix_time;
+  g_host_api.get_local_time = api_get_local_time;
 
   const int rc = esp_elf_register_symbol(kPocketBuddySymbols);
   Serial.printf("[runtime] Registered HostApi v%u symbol table (rc=%d)\n",

@@ -1,6 +1,8 @@
 #include <Arduino.h>
+#include <WiFi.h>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <esp_sleep.h>
 
 #include "board_hal.h"
@@ -21,10 +23,18 @@ using namespace pocketbuddy;
 enum class OsScreen : uint8_t {
   Launcher = 0,
   Settings,
+  ClockSettings,
   DeviceInfo,
 };
 
+struct RowHitBox {
+  int16_t y0  = 0;
+  int16_t y1  = 0;
+  size_t  idx = 0;
+};
+
 constexpr uint32_t kActivePollWindowMs = 2000;
+constexpr size_t   kMaxHitBoxes        = 16;
 
 SystemSettings g_settings;
 AppRegistry    g_registry;
@@ -32,7 +42,29 @@ TtfFontEngine  g_font_engine;
 OsScreen       g_screen        = OsScreen::Launcher;
 size_t         g_selected_idx  = 0;
 uint32_t       g_last_act_ms   = 0;
+int            g_last_clk_min  = -1;
 char           g_notice[72]    = {};
+RowHitBox      g_hit_boxes[kMaxHitBoxes];
+size_t         g_hit_box_count = 0;
+
+void clearHitBoxes() {
+  g_hit_box_count = 0;
+}
+
+void registerHitBox(int16_t y, int16_t h, size_t idx) {
+  if (g_hit_box_count < kMaxHitBoxes) {
+    g_hit_boxes[g_hit_box_count++] = RowHitBox{y, static_cast<int16_t>(y + h), idx};
+  }
+}
+
+int findHitBox(int16_t y) {
+  for (size_t i = 0; i < g_hit_box_count; ++i) {
+    if (y >= g_hit_boxes[i].y0 && y <= g_hit_boxes[i].y1) {
+      return static_cast<int>(g_hit_boxes[i].idx);
+    }
+  }
+  return -1;
+}
 
 void setNotice(const char* msg) {
   if (msg == nullptr) {
@@ -83,14 +115,28 @@ void drawHeader(BoardHal& board, const char* title) {
   gfx.setCursor(16, 18);
   gfx.print(title);
 
-  char right[40];
+  char right[48];
+  char clk[16];
+  const bool hasClk = SettingsStore::formatLocalTime(g_settings, clk, sizeof(clk));
   if (batt.valid) {
-    std::snprintf(right, sizeof(right), "%s %d%%%s",
-                  board.isSdMounted() ? "SD" : "--",
-                  static_cast<int>(batt.percent),
-                  batt.charging ? "+" : "");
+    if (hasClk) {
+      std::snprintf(right, sizeof(right), "%s  %s %d%%%s",
+                    clk,
+                    board.isSdMounted() ? "SD" : "--",
+                    static_cast<int>(batt.percent),
+                    batt.charging ? "+" : "");
+    } else {
+      std::snprintf(right, sizeof(right), "%s %d%%%s",
+                    board.isSdMounted() ? "SD" : "--",
+                    static_cast<int>(batt.percent),
+                    batt.charging ? "+" : "");
+    }
   } else {
-    std::snprintf(right, sizeof(right), "%s BAT?", board.isSdMounted() ? "SD" : "--");
+    if (hasClk) {
+      std::snprintf(right, sizeof(right), "%s  %s BAT?", clk, board.isSdMounted() ? "SD" : "--");
+    } else {
+      std::snprintf(right, sizeof(right), "%s BAT?", board.isSdMounted() ? "SD" : "--");
+    }
   }
   int16_t x1 = 0, y1 = 0;
   uint16_t tw = 0, th = 0;
@@ -117,12 +163,17 @@ void drawFooter(BoardHal& board, const char* line1, const char* line2) {
   }
 }
 
-void drawRow(BoardHal& board, int16_t y, const char* left, const char* right, bool selected) {
+void drawRow(BoardHal& board, int16_t y, const char* left, const char* right, bool selected,
+             size_t hitIdx = SIZE_MAX) {
   Adafruit_GFX& gfx = board.gfx();
   const int16_t w = static_cast<int16_t>(board.screenWidth());
   const uint8_t sz = uiTextSize();
   const int16_t rowH = uiRowHeight();
   const int16_t textY = y + (rowH - static_cast<int16_t>(sz * 8)) / 2;
+
+  if (hitIdx != SIZE_MAX) {
+    registerHitBox(y, rowH, hitIdx);
+  }
 
   gfx.setTextColor(kColorBlack);
   if (selected) {
@@ -161,6 +212,7 @@ void drawLauncher(BoardHal& board) {
   Adafruit_GFX& gfx = board.gfx();
   const int16_t w = static_cast<int16_t>(board.screenWidth());
 
+  clearHitBoxes();
   board.clearBuffer();
   drawHeader(board, "pocket-buddy");
 
@@ -198,7 +250,7 @@ void drawLauncher(BoardHal& board) {
     for (size_t i = 0; i < g_registry.count(); ++i) {
       const AppEntry& app = g_registry.at(i);
       const char* badge = app.compatible ? app.version : app.incompat_msg;
-      drawRow(board, y, app.name, badge, g_selected_idx == i);
+      drawRow(board, y, app.name, badge, g_selected_idx == i, i);
       y += rowStep;
     }
     y += 8;
@@ -214,20 +266,23 @@ void drawLauncher(BoardHal& board) {
   const size_t settingsIdx = g_registry.count() + 1;
   const size_t infoIdx     = g_registry.count() + 2;
 
-  drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == connectIdx);
+  drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == connectIdx, connectIdx);
   y += rowStep;
-  drawRow(board, y, "Settings", ">", g_selected_idx == settingsIdx);
+  drawRow(board, y, "Settings", ">", g_selected_idx == settingsIdx, settingsIdx);
   y += rowStep;
-  drawRow(board, y, "Device Info", ">", g_selected_idx == infoIdx);
+  drawRow(board, y, "Device Info", ">", g_selected_idx == infoIdx, infoIdx);
 
-  drawFooter(board, "UP/DN: select   OK: open", "Hold UP: clear  OK: sleep");
+  drawFooter(board,
+             board.isTouchReady() ? "Tap row or UP/DN + OK" : "UP/DN: select   OK: open",
+             "Hold UP: clear  OK: sleep");
 }
 
 // --- Settings Screen ---
 
-constexpr size_t kSettingsItemCount = 5;
+constexpr size_t kSettingsItemCount = 6;
 
 void drawSettings(BoardHal& board) {
+  clearHitBoxes();
   board.clearBuffer();
   drawHeader(board, "Settings");
 
@@ -236,7 +291,7 @@ void drawSettings(BoardHal& board) {
   char val[32];
 
   drawRow(board, y, "Font Size", SettingsStore::fontSizeLabel(g_settings.font_size_preset),
-          g_selected_idx == 0);
+          g_selected_idx == 0, 0);
   y += step;
 
   if (g_settings.sleep_timeout_sec == 0) {
@@ -245,20 +300,111 @@ void drawSettings(BoardHal& board) {
     std::snprintf(val, sizeof(val), "%u min",
                   static_cast<unsigned>(g_settings.sleep_timeout_sec / 60));
   }
-  drawRow(board, y, "Timeout", val, g_selected_idx == 1);
+  drawRow(board, y, "Timeout", val, g_selected_idx == 1, 1);
   y += step;
 
   drawRow(board, y, "Sleep", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
-          g_selected_idx == 2);
+          g_selected_idx == 2, 2);
+  y += step;
+
+  SettingsStore::formatTimezoneLabel(g_settings.tz_offset_min, val, sizeof(val));
+  drawRow(board, y, "Clock & TZ", val, g_selected_idx == 3, 3);
   y += step;
 
   drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
-          g_selected_idx == 3);
+          g_selected_idx == 4, 4);
   y += step;
 
-  drawRow(board, y, "Back", "<", g_selected_idx == 4);
+  drawRow(board, y, "Back", "<", g_selected_idx == 5, 5);
 
-  drawFooter(board, "UP/DN: move   OK: change", "Hold UP: back");
+  drawFooter(board, "Tap / OK: change", "Swipe right / Hold UP: back");
+}
+
+// --- Clock & Timezone Screen ---
+
+constexpr size_t kClockItemCount = 8;
+
+void drawClockSettings(BoardHal& board) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, "Clock & Timezone");
+
+  int16_t y = 68;
+  char dtBuf[32];
+  char tzBuf[24];
+  SettingsStore::formatLocalDateTime(g_settings, dtBuf, sizeof(dtBuf));
+  SettingsStore::formatTimezoneLabel(g_settings.tz_offset_min, tzBuf, sizeof(tzBuf));
+
+  gfx.drawRect(16, y, w - 32, 60, kColorBlack);
+  gfx.setTextColor(kColorBlack);
+  gfx.setTextSize(2);
+  gfx.setCursor(28, y + 12);
+  gfx.print(dtBuf);
+  gfx.setCursor(28, y + 36);
+  gfx.print(tzBuf);
+  if (g_notice[0] != '\0') {
+    gfx.print("  |  ");
+    gfx.print(g_notice);
+  }
+  y += 74;
+
+  const int16_t step = uiRowStep();
+  drawRow(board, y, "Timezone", tzBuf, g_selected_idx == 0, 0);
+  y += step;
+  drawRow(board, y, "Clock Format", g_settings.use_24h_clock ? "24-hour" : "12-hour",
+          g_selected_idx == 1, 1);
+  y += step;
+  drawRow(board, y, "Sync NTP (Wi-Fi)", g_settings.wifi_ssid[0] ? "Sync" : "No Wi-Fi",
+          g_selected_idx == 2, 2);
+  y += step;
+  drawRow(board, y, "Adjust +1 Hour", "+1h", g_selected_idx == 3, 3);
+  y += step;
+  drawRow(board, y, "Adjust -1 Hour", "-1h", g_selected_idx == 4, 4);
+  y += step;
+  drawRow(board, y, "Adjust +1 Min", "+1m", g_selected_idx == 5, 5);
+  y += step;
+  drawRow(board, y, "Adjust -1 Min", "-1m", g_selected_idx == 6, 6);
+  y += step;
+  drawRow(board, y, "Back", "<", g_selected_idx == 7, 7);
+
+  drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
+}
+
+void syncClockFromWifi(BoardHal& board) {
+  if (g_settings.wifi_ssid[0] == '\0') {
+    setNotice("Set Wi-Fi in Connect");
+    return;
+  }
+  setNotice("Syncing NTP...");
+  drawClockSettings(board);
+  board.refresh(false);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(g_settings.wifi_ssid, g_settings.wifi_pass);
+  const uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < 10000u) {
+    delay(100);
+  }
+  bool ok = false;
+  if (WiFi.status() == WL_CONNECTED) {
+    ok = SettingsStore::syncTimeViaNtp(board, g_settings, 6000);
+  }
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  setNotice(ok ? "Synced!" : "Sync failed");
+}
+
+void adjustRtcSeconds(BoardHal& board, int32_t deltaSec) {
+  time_t now = time(nullptr);
+  if (!SettingsStore::isClockValid()) {
+    // Seed a sensible baseline (2026-01-01 00:00:00 UTC) if unset.
+    now = 1767225600;
+  }
+  board.writeRtcUtc(now + deltaSec);
 }
 
 // --- Device Info Screen ---
@@ -328,15 +474,27 @@ void drawDeviceInfo(BoardHal& board) {
                 static_cast<unsigned>(g_registry.count()));
   line(buf);
 
-  drawFooter(board, "OK / Hold UP: back", "Hold OK: sleep / power off");
+  std::snprintf(buf, sizeof(buf), "Touch:   %s",
+                board.isTouchReady() ? "GT911 ready" : "Unavailable");
+  line(buf);
+
+  char dtBuf[32];
+  char tzBuf[16];
+  SettingsStore::formatLocalDateTime(g_settings, dtBuf, sizeof(dtBuf));
+  SettingsStore::formatTimezoneLabel(g_settings.tz_offset_min, tzBuf, sizeof(tzBuf));
+  std::snprintf(buf, sizeof(buf), "Clock:   %s (%s)", dtBuf, tzBuf);
+  line(buf);
+
+  drawFooter(board, "Tap / OK / Hold UP: back", "Hold OK: sleep / power off");
 }
 
 void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
   switch (g_screen) {
-    case OsScreen::Settings:   drawSettings(board);   break;
-    case OsScreen::DeviceInfo: drawDeviceInfo(board); break;
+    case OsScreen::Settings:      drawSettings(board);      break;
+    case OsScreen::ClockSettings: drawClockSettings(board); break;
+    case OsScreen::DeviceInfo:    drawDeviceInfo(board);    break;
     case OsScreen::Launcher:
-    default:                   drawLauncher(board);   break;
+    default:                      drawLauncher(board);      break;
   }
   board.refresh(forceFull);
 }
@@ -445,14 +603,68 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           SettingsStore::save(g_settings);
           break;
         case 3:
+          g_screen = OsScreen::ClockSettings;
+          g_selected_idx = 0;
+          forceFull = true;
+          break;
+        case 4:
           if (!board.isSdMounted()) {
             board.mountSd();
           }
           g_registry.scan(board);
           break;
-        case 4:
+        case 5:
           g_screen = OsScreen::Launcher;
           g_selected_idx = g_registry.count() + 1;
+          forceFull = true;
+          break;
+      }
+      renderCurrentScreen(board, forceFull);
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::ClockSettings) {
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (kClockItemCount - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % kClockItemCount;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::Settings;
+      g_selected_idx = 3;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      bool forceFull = false;
+      switch (g_selected_idx) {
+        case 0:
+          g_settings.tz_offset_min = SettingsStore::nextTimezonePreset(g_settings.tz_offset_min);
+          SettingsStore::save(g_settings);
+          break;
+        case 1:
+          g_settings.use_24h_clock = !g_settings.use_24h_clock;
+          SettingsStore::save(g_settings);
+          break;
+        case 2:
+          syncClockFromWifi(board);
+          forceFull = true;
+          break;
+        case 3:
+          adjustRtcSeconds(board, 3600);
+          break;
+        case 4:
+          adjustRtcSeconds(board, -3600);
+          break;
+        case 5:
+          adjustRtcSeconds(board, 60);
+          break;
+        case 6:
+          adjustRtcSeconds(board, -60);
+          break;
+        case 7:
+          g_screen = OsScreen::Settings;
+          g_selected_idx = 3;
           forceFull = true;
           break;
       }
@@ -470,15 +682,36 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
   }
 }
 
+void handleTouch(BoardHal& board, const TouchEvent& tev) {
+  if (tev.gesture == TouchGesture::SwipeRight) {
+    if (g_screen != OsScreen::Launcher) {
+      handleEvent(board, LogicalEvent::Back);
+    }
+    return;
+  }
+
+  if (tev.gesture == TouchGesture::Tap) {
+    if (g_screen == OsScreen::DeviceInfo) {
+      handleEvent(board, LogicalEvent::Back);
+      return;
+    }
+    const int hitIdx = findHitBox(tev.y);
+    if (hitIdx >= 0) {
+      g_selected_idx = static_cast<size_t>(hitIdx);
+      handleEvent(board, LogicalEvent::Confirm);
+    }
+  }
+}
+
 }  // namespace
 
 void setup() {
+  Serial.begin(115200);
   BoardHal& board = getBoard();
   board.init();
 
-  Serial.begin(115200);
   const uint32_t start = millis();
-  while (!Serial && (millis() - start) < 1200) {
+  while (!Serial && (millis() - start) < 800) {
     delay(10);
   }
 
@@ -533,6 +766,26 @@ void loop() {
     // Start active polling window AFTER screen refresh completes.
     g_last_act_ms = millis();
     return;
+  }
+
+  TouchEvent tev{};
+  if (board.pollTouch(tev)) {
+    handleTouch(board, tev);
+    g_last_act_ms = millis();
+    return;
+  }
+
+  // Keep the header clock fresh when the minute rolls over on Launcher.
+  if (g_screen == OsScreen::Launcher && SettingsStore::isClockValid()) {
+    const time_t now = time(nullptr);
+    struct tm t{};
+    localtime_r(&now, &t);
+    if (g_last_clk_min != -1 && t.tm_min != g_last_clk_min) {
+      g_last_clk_min = t.tm_min;
+      renderCurrentScreen(board, false);
+    } else if (g_last_clk_min == -1) {
+      g_last_clk_min = t.tm_min;
+    }
   }
 
   // Enforce configured screen sleep timeout.

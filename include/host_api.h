@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// Pocket Buddy HostApi (v3 — backwards-compatible with Core v1 & v2)
+// Pocket Buddy HostApi (v4 — backwards-compatible with Core v1, v2 & v3)
 //
 // Stable, plain-C ABI boundary between the Base OS (flash) and dynamically
 // loaded external .elf apps on microSD (/apps/<app-id>/bin/<arch>.elf).
@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define PB_HOST_API_VERSION 3u
+#define PB_HOST_API_VERSION 4u
 
 // Hardware capability flags (matches BoardCapabilities).
 #define PB_CAP_SD            (1u << 0)
@@ -76,6 +76,37 @@ typedef struct PbDirEntry {
   uint32_t size_bytes;
   bool     is_dir;
 } PbDirEntry;
+
+typedef enum PbTouchGesture {
+  PB_TOUCH_NONE        = 0,
+  PB_TOUCH_TAP         = 1,
+  PB_TOUCH_LONG_PRESS  = 2,
+  PB_TOUCH_SWIPE_LEFT  = 3,
+  PB_TOUCH_SWIPE_RIGHT = 4,
+  PB_TOUCH_SWIPE_UP    = 5,
+  PB_TOUCH_SWIPE_DOWN  = 6,
+} PbTouchGesture;
+
+typedef struct PbTouchEvent {
+  PbTouchGesture gesture;
+  int16_t        x;
+  int16_t        y;
+  int16_t        start_x;
+  int16_t        start_y;
+} PbTouchEvent;
+
+typedef struct PbDateTime {
+  uint16_t year;           // e.g. 2026
+  uint8_t  month;          // 1..12
+  uint8_t  day;            // 1..31
+  uint8_t  hour;           // 0..23 (local time)
+  uint8_t  minute;         // 0..59
+  uint8_t  second;         // 0..59
+  uint8_t  weekday;        // 0=Sun..6=Sat
+  int16_t  tz_offset_min;  // Minutes from UTC (e.g. +660)
+  bool     use_24h;
+  bool     valid;
+} PbDateTime;
 
 typedef struct PbFileHandle PbFileHandle;
 typedef struct PbDirHandle  PbDirHandle;
@@ -219,6 +250,11 @@ typedef struct PbHostApi {
   PbDirHandle* (*dir_open)(const char* path);
   bool         (*dir_next)(PbDirHandle* dir, PbDirEntry* out);
   void         (*dir_close)(PbDirHandle* dir);
+
+  // --- Touch & Clock (appended in v4) ---
+  bool    (*poll_touch)(PbTouchEvent* out);
+  int64_t (*get_unix_time)(void);
+  bool    (*get_local_time)(PbDateTime* out);
 } PbHostApi;
 
 // Symbol exported by Base OS to external .elf apps via esp_elf_register_symbol().
