@@ -205,6 +205,12 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <option value="1">24-hour (17:30)</option>
       <option value="0">12-hour (5:30p)</option>
     </select>
+    <label>Launcher Layout</label>
+    <select id="setLauncherMode">
+      <option value="0">List</option>
+      <option value="1">Card</option>
+      <option value="2">Thumbnail Grid</option>
+    </select>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button onclick="saveSettings()">Save Settings</button>
       <button class="ghost" onclick="syncBrowserTime()">Sync Clock &amp; Timezone from Browser</button>
@@ -300,6 +306,9 @@ async function refresh() {
   document.getElementById('setWallpaper').value = String(st.sleep_wallpaper);
   if (typeof st.use_24h_clock === 'boolean') {
     document.getElementById('setClk24h').value = st.use_24h_clock ? '1' : '0';
+  }
+  if (typeof st.launcher_mode === 'number') {
+    document.getElementById('setLauncherMode').value = String(st.launcher_mode);
   }
   if (st.wifi_ssid) document.getElementById('ssid').value = st.wifi_ssid;
 
@@ -504,7 +513,8 @@ async function saveSettings() {
       font_size_preset: Number(document.getElementById('setFontSz').value),
       sleep_timeout_sec: Number(document.getElementById('setTimeout').value),
       sleep_wallpaper: Number(document.getElementById('setWallpaper').value),
-      use_24h_clock: document.getElementById('setClk24h').value === '1'
+      use_24h_clock: document.getElementById('setClk24h').value === '1',
+      launcher_mode: Number(document.getElementById('setLauncherMode').value)
     };
     const res = await fetch('/api/settings', {
       method: 'POST',
@@ -991,6 +1001,7 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     doc["sleep_wallpaper_file"] = settings.sleep_wallpaper_file;
     doc["tz_offset_min"]     = settings.tz_offset_min;
     doc["use_24h_clock"]     = settings.use_24h_clock;
+    doc["launcher_mode"]     = static_cast<uint8_t>(settings.launcher_mode);
     doc["wifi_ssid"]         = settings.wifi_ssid;
     doc["wifi_configured"]   = (settings.wifi_ssid[0] != '\0');
     String out;
@@ -1029,6 +1040,10 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     }
     if (doc["use_24h_clock"].is<bool>()) {
       settings.use_24h_clock = doc["use_24h_clock"].as<bool>();
+    }
+    if (doc["launcher_mode"].is<int>()) {
+      const int v = doc["launcher_mode"].as<int>();
+      if (v >= 0 && v <= 2) settings.launcher_mode = static_cast<LauncherViewMode>(v);
     }
     SettingsStore::save(settings);
     AppRuntime::syncSettings(settings);
