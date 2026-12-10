@@ -117,6 +117,17 @@ class BoardHal {
   virtual void          refresh(bool forceFull = false) = 0;
   virtual uint8_t       partialRefreshCount() const = 0;
   virtual uint8_t       maxPartialBeforeFull() const = 0;
+  virtual size_t        framebufferSize() const { return 0; }
+  virtual bool          copyFramebufferOut(uint8_t* dst, size_t len) const {
+    (void)dst;
+    (void)len;
+    return false;
+  }
+  virtual bool          copyFramebufferIn(const uint8_t* src, size_t len) {
+    (void)src;
+    (void)len;
+    return false;
+  }
 
   // Input
   virtual LogicalEvent pollEvent() = 0;
