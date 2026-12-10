@@ -15,6 +15,12 @@ enum class SleepWallpaperStyle : uint8_t {
   Random = 4,
 };
 
+enum class LauncherViewMode : uint8_t {
+  List = 0,
+  Card = 1,
+  Thumbnail = 2,
+};
+
 struct SystemSettings {
   uint16_t            sleep_timeout_sec = 300;  // 0 = Never; presets: 60, 180, 300, 600, 0
   uint8_t             font_size_preset  = 2;    // 1 = Small, 2 = Medium, 3 = Large
@@ -24,6 +30,7 @@ struct SystemSettings {
   char                wifi_pass[65]     = {};
   int16_t             tz_offset_min     = 0;     // Minutes from UTC (e.g. +660 = UTC+11:00)
   bool                use_24h_clock     = true;
+  LauncherViewMode    launcher_mode     = LauncherViewMode::List;
 };
 
 class SettingsStore {
@@ -33,9 +40,11 @@ class SettingsStore {
 
   static const char* fontSizeLabel(uint8_t preset);
   static const char* wallpaperLabel(SleepWallpaperStyle style);
+  static const char* launcherModeLabel(LauncherViewMode mode);
   static uint16_t    nextTimeoutPreset(uint16_t current);
   static uint8_t     nextFontSizePreset(uint8_t current);
   static SleepWallpaperStyle nextWallpaperStyle(SleepWallpaperStyle current);
+  static LauncherViewMode    nextLauncherMode(LauncherViewMode current);
   static int16_t     nextTimezonePreset(int16_t current);
   static void        formatTimezoneLabel(int16_t offsetMin, char* buf, size_t len);
   static void        applyTimezone(int16_t offsetMin);

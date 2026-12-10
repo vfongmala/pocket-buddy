@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -30,15 +31,18 @@ enum class OsScreen : uint8_t {
   DeviceInfo,
 };
 
-struct RowHitBox {
-  int16_t y0  = 0;
-  int16_t y1  = 0;
-  size_t  idx = 0;
+struct RectHitBox {
+  int16_t x0 = 0;
+  int16_t y0 = 0;
+  int16_t x1 = 0;
+  int16_t y1 = 0;
+  int     id = 0;
 };
 
 constexpr uint32_t kActivePollWindowMs = 2000;
-constexpr size_t   kMaxHitBoxes        = 16;
+constexpr size_t   kMaxHitBoxes        = 24;
 constexpr size_t   kMaxWallpapers      = 8;
+constexpr int      kHitToggleLauncher  = -100;
 
 SystemSettings g_settings;
 AppRegistry    g_registry;
@@ -48,7 +52,7 @@ size_t         g_selected_idx  = 0;
 uint32_t       g_last_act_ms   = 0;
 int            g_last_clk_min  = -1;
 char           g_notice[72]    = {};
-RowHitBox      g_hit_boxes[kMaxHitBoxes];
+RectHitBox     g_hit_boxes[kMaxHitBoxes];
 size_t         g_hit_box_count = 0;
 WallpaperEntry g_wallpapers[kMaxWallpapers];
 size_t         g_wallpaper_count = 0;
@@ -57,16 +61,22 @@ void clearHitBoxes() {
   g_hit_box_count = 0;
 }
 
-void registerHitBox(int16_t y, int16_t h, size_t idx) {
+void registerRectHitBox(int16_t x, int16_t y, int16_t w, int16_t h, int id) {
   if (g_hit_box_count < kMaxHitBoxes) {
-    g_hit_boxes[g_hit_box_count++] = RowHitBox{y, static_cast<int16_t>(y + h), idx};
+    g_hit_boxes[g_hit_box_count++] =
+        RectHitBox{x, y, static_cast<int16_t>(x + w), static_cast<int16_t>(y + h), id};
   }
 }
 
-int findHitBox(int16_t y) {
+void registerHitBox(int16_t y, int16_t h, size_t idx) {
+  registerRectHitBox(0, y, 480, h, static_cast<int>(idx));
+}
+
+int findHitBox(int16_t x, int16_t y) {
   for (size_t i = 0; i < g_hit_box_count; ++i) {
-    if (y >= g_hit_boxes[i].y0 && y <= g_hit_boxes[i].y1) {
-      return static_cast<int>(g_hit_boxes[i].idx);
+    if (x >= g_hit_boxes[i].x0 && x <= g_hit_boxes[i].x1 &&
+        y >= g_hit_boxes[i].y0 && y <= g_hit_boxes[i].y1) {
+      return g_hit_boxes[i].id;
     }
   }
   return -1;
@@ -207,22 +217,190 @@ void drawRow(BoardHal& board, int16_t y, const char* left, const char* right, bo
   }
 }
 
-// --- Launcher Screen ---
+// --- Launcher Screen (List / Card / Thumbnail Grid) ---
+
+enum class LauncherIcon : uint8_t {
+  GenericApp = 0,
+  Book,
+  Thermometer,
+  Wifi,
+  Settings,
+  Info,
+};
+
+struct LauncherItem {
+  const char*  title;
+  const char*  subtitle;
+  const char*  badge;
+  LauncherIcon icon;
+};
 
 size_t launcherItemCount() {
   // All discovered SD apps + 3 built-in Base OS items ("Connect (Wi-Fi)", "Settings", "Device Info").
   return g_registry.count() + 3;
 }
 
+LauncherItem getLauncherItem(size_t idx) {
+  if (idx < g_registry.count()) {
+    const AppEntry& app = g_registry.at(idx);
+    LauncherIcon ic = LauncherIcon::GenericApp;
+    if (std::strstr(app.id, "reader") != nullptr) {
+      ic = LauncherIcon::Book;
+    } else if (std::strstr(app.id, "room") != nullptr) {
+      ic = LauncherIcon::Thermometer;
+    }
+    return LauncherItem{
+        app.name,
+        app.compatible ? "App" : app.incompat_msg,
+        app.compatible ? app.version : "!",
+        ic,
+    };
+  }
+  const size_t sysIdx = idx - g_registry.count();
+  if (sysIdx == 0) {
+    return LauncherItem{"Connect (Wi-Fi)", "Web UI, Files & OTA", ">", LauncherIcon::Wifi};
+  }
+  if (sysIdx == 1) {
+    return LauncherItem{"Settings", "Display, Clock, Sleep", ">", LauncherIcon::Settings};
+  }
+  return LauncherItem{"Device Info", "Hardware & Battery", ">", LauncherIcon::Info};
+}
+
+void drawLauncherIcon(Adafruit_GFX& gfx, int16_t x, int16_t y, int16_t sz,
+                      LauncherIcon icon, char initial) {
+  const int16_t cx = x + sz / 2;
+  const int16_t cy = y + sz / 2;
+  gfx.drawRect(x, y, sz, sz, kColorBlack);
+  gfx.drawRect(x + 1, y + 1, sz - 2, sz - 2, kColorBlack);
+
+  switch (icon) {
+    case LauncherIcon::Book: {
+      const int16_t bw = (sz * 64) / 100;
+      const int16_t bh = (sz * 52) / 100;
+      const int16_t bx = cx - bw / 2;
+      const int16_t by = cy - bh / 2;
+      gfx.drawRect(bx, by, bw, bh, kColorBlack);
+      gfx.drawFastVLine(cx, by, bh, kColorBlack);
+      gfx.drawFastVLine(cx - 1, by, bh, kColorBlack);
+      for (int16_t ly = by + 7; ly < by + bh - 5; ly += 6) {
+        gfx.drawFastHLine(bx + 4, ly, bw / 2 - 8, kColorBlack);
+        gfx.drawFastHLine(cx + 4, ly, bw / 2 - 8, kColorBlack);
+      }
+      break;
+    }
+    case LauncherIcon::Thermometer: {
+      const int16_t stemW = 8;
+      const int16_t stemH = (sz * 46) / 100;
+      const int16_t topY  = cy - stemH / 2 - 4;
+      gfx.drawRect(cx - stemW / 2, topY, stemW, stemH, kColorBlack);
+      gfx.fillCircle(cx, topY + stemH + 4, 8, kColorBlack);
+      gfx.fillRect(cx - 2, topY + stemH / 2, 4, stemH / 2 + 2, kColorBlack);
+      for (int16_t ty = topY + 4; ty < topY + stemH - 2; ty += 6) {
+        gfx.drawFastHLine(cx + stemW / 2 + 2, ty, 5, kColorBlack);
+      }
+      break;
+    }
+    case LauncherIcon::Wifi: {
+      gfx.fillCircle(cx, cy + sz / 5, 4, kColorBlack);
+      for (int r = 10; r <= (sz * 34) / 100; r += 7) {
+        // Upper arc approximated with clean pixel steps.
+        for (int deg = -50; deg <= 50; deg += 4) {
+          const float rad = static_cast<float>(deg) * 0.0174533f;
+          const int16_t px = cx + static_cast<int16_t>(sinf(rad) * r);
+          const int16_t py = cy + sz / 5 - static_cast<int16_t>(cosf(rad) * r);
+          gfx.fillRect(px, py, 2, 2, kColorBlack);
+        }
+      }
+      break;
+    }
+    case LauncherIcon::Settings: {
+      const int16_t barW = (sz * 62) / 100;
+      const int16_t bx   = cx - barW / 2;
+      const int16_t offsets[3] = {barW / 4, (barW * 3) / 4, barW / 2};
+      for (int i = 0; i < 3; ++i) {
+        const int16_t ly = cy - 12 + i * 12;
+        gfx.fillRect(bx, ly, barW, 2, kColorBlack);
+        gfx.fillRect(bx + offsets[i] - 4, ly - 3, 8, 8, kColorBlack);
+      }
+      break;
+    }
+    case LauncherIcon::Info: {
+      const int16_t r = (sz * 34) / 100;
+      gfx.drawCircle(cx, cy, r, kColorBlack);
+      gfx.drawCircle(cx, cy, r - 1, kColorBlack);
+      gfx.fillCircle(cx, cy - r / 2 + 2, 3, kColorBlack);
+      gfx.fillRect(cx - 2, cy - 3, 5, r / 2 + 4, kColorBlack);
+      break;
+    }
+    case LauncherIcon::GenericApp:
+    default: {
+      char s[2] = {initial ? initial : 'A', '\0'};
+      const uint8_t tsz = (sz >= 64) ? 4 : 3;
+      gfx.setTextSize(tsz);
+      gfx.setTextColor(kColorBlack);
+      int16_t x1 = 0, y1 = 0;
+      uint16_t tw = 0, th = 0;
+      gfx.getTextBounds(s, 0, 0, &x1, &y1, &tw, &th);
+      gfx.setCursor(cx - static_cast<int16_t>(tw) / 2, cy - static_cast<int16_t>(th) / 2);
+      gfx.print(s);
+      break;
+    }
+  }
+}
+
+void drawModeTogglePill(BoardHal& board, int16_t y) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+  char label[24];
+  std::snprintf(label, sizeof(label), "[%s]",
+                SettingsStore::launcherModeLabel(g_settings.launcher_mode));
+  gfx.setTextSize(2);
+  gfx.setTextColor(kColorBlack);
+  int16_t x1 = 0, y1 = 0;
+  uint16_t tw = 0, th = 0;
+  gfx.getTextBounds(label, 0, 0, &x1, &y1, &tw, &th);
+  const int16_t pillW = static_cast<int16_t>(tw) + 18;
+  const int16_t pillH = 30;
+  const int16_t pillX = w - pillW - 16;
+  gfx.drawRect(pillX, y - 4, pillW, pillH, kColorBlack);
+  gfx.setCursor(pillX + 9, y + 3);
+  gfx.print(label);
+  registerRectHitBox(pillX - 6, y - 8, pillW + 12, pillH + 8, kHitToggleLauncher);
+}
+
+void drawTruncatedCentered(Adafruit_GFX& gfx, int16_t cx, int16_t y, int16_t maxW,
+                           const char* text, uint8_t sz) {
+  char buf[36];
+  std::strncpy(buf, text ? text : "", sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
+  gfx.setTextSize(sz);
+  int16_t x1 = 0, y1 = 0;
+  uint16_t tw = 0, th = 0;
+  gfx.getTextBounds(buf, 0, 0, &x1, &y1, &tw, &th);
+  while (static_cast<int16_t>(tw) > maxW && std::strlen(buf) > 3) {
+    const size_t n = std::strlen(buf);
+    buf[n - 1] = '\0';
+    buf[n - 2] = '.';
+    buf[n - 3] = '.';
+    gfx.getTextBounds(buf, 0, 0, &x1, &y1, &tw, &th);
+  }
+  gfx.setCursor(cx - static_cast<int16_t>(tw) / 2, y);
+  gfx.print(buf);
+}
+
 void drawLauncher(BoardHal& board) {
   Adafruit_GFX& gfx = board.gfx();
   const int16_t w = static_cast<int16_t>(board.screenWidth());
+  const size_t total = launcherItemCount();
+  if (g_selected_idx >= total) {
+    g_selected_idx = 0;
+  }
 
   clearHitBoxes();
   board.clearBuffer();
   drawHeader(board, "pocket-buddy");
 
-  int16_t y = 68;
+  int16_t y = 66;
 
   if (g_notice[0] != '\0') {
     gfx.fillRect(16, y, w - 32, 36, kColorBlack);
@@ -231,73 +409,189 @@ void drawLauncher(BoardHal& board) {
     gfx.setCursor(26, y + 10);
     gfx.print(g_notice);
     gfx.setTextColor(kColorBlack);
-    y += 48;
+    y += 46;
   }
 
-  const uint8_t sz = uiTextSize();
-  const int16_t rowStep = uiRowStep();
-  const int16_t lineStep = uiLineStep();
+  if (g_settings.launcher_mode == LauncherViewMode::List) {
+    const uint8_t sz = uiTextSize();
+    const int16_t rowStep = uiRowStep();
+    const int16_t lineStep = uiLineStep();
 
-  // External apps section
-  gfx.setTextSize(sz);
-  gfx.setCursor(16, y);
-  gfx.print("APPS");
-  y += lineStep;
+    gfx.setTextSize(sz);
+    gfx.setCursor(16, y);
+    gfx.print("APPS");
+    drawModeTogglePill(board, y);
+    y += lineStep + 6;
 
-  if (g_registry.count() == 0) {
-    const int16_t boxH = lineStep * 2 + 24;
-    gfx.drawRect(16, y, w - 32, boxH, kColorBlack);
-    gfx.setCursor(28, y + 12);
-    gfx.print(board.isSdMounted() ? "No apps installed yet." : "No microSD card.");
-    gfx.setCursor(28, y + 12 + lineStep);
-    gfx.print("Drop .elf in /apps/");
-    y += boxH + 16;
-  } else {
-    for (size_t i = 0; i < g_registry.count(); ++i) {
-      const AppEntry& app = g_registry.at(i);
-      const char* badge = app.compatible ? app.version : app.incompat_msg;
-      drawRow(board, y, app.name, badge, g_selected_idx == i, i);
-      y += rowStep;
+    if (g_registry.count() == 0) {
+      const int16_t boxH = lineStep * 2 + 24;
+      gfx.drawRect(16, y, w - 32, boxH, kColorBlack);
+      gfx.setCursor(28, y + 12);
+      gfx.print(board.isSdMounted() ? "No apps installed yet." : "No microSD card.");
+      gfx.setCursor(28, y + 12 + lineStep);
+      gfx.print("Drop .elf in /apps/");
+      y += boxH + 16;
+    } else {
+      for (size_t i = 0; i < g_registry.count(); ++i) {
+        const AppEntry& app = g_registry.at(i);
+        const char* badge = app.compatible ? app.version : app.incompat_msg;
+        drawRow(board, y, app.name, badge, g_selected_idx == i, i);
+        y += rowStep;
+      }
+      y += 8;
     }
-    y += 8;
+
+    gfx.setTextSize(sz);
+    gfx.setCursor(16, y);
+    gfx.print("SYSTEM");
+    y += lineStep;
+
+    const size_t connectIdx  = g_registry.count();
+    const size_t settingsIdx = g_registry.count() + 1;
+    const size_t infoIdx     = g_registry.count() + 2;
+
+    drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == connectIdx, connectIdx);
+    y += rowStep;
+    drawRow(board, y, "Settings", ">", g_selected_idx == settingsIdx, settingsIdx);
+    y += rowStep;
+    drawRow(board, y, "Device Info", ">", g_selected_idx == infoIdx, infoIdx);
+
+    drawFooter(board,
+               board.isTouchReady() ? "Tap row or [List] to switch" : "UP/DN: select   OK: open",
+               "Hold UP: clear  OK: power menu");
+    return;
   }
 
-  // Built-in Base OS section
-  gfx.setTextSize(sz);
-  gfx.setCursor(16, y);
-  gfx.print("SYSTEM");
-  y += lineStep;
+  // --- Card & Thumbnail modes (paginated, 6 items per page) ---
+  constexpr size_t kPerPage = 6;
+  const size_t pageCount = (total + kPerPage - 1) / kPerPage;
+  const size_t curPage   = g_selected_idx / kPerPage;
+  const size_t pageStart = curPage * kPerPage;
+  const size_t pageEnd   = (pageStart + kPerPage < total) ? (pageStart + kPerPage) : total;
 
-  const size_t connectIdx  = g_registry.count();
-  const size_t settingsIdx = g_registry.count() + 1;
-  const size_t infoIdx     = g_registry.count() + 2;
+  char topLeft[32];
+  if (pageCount > 1) {
+    std::snprintf(topLeft, sizeof(topLeft), "HOME (%u/%u)",
+                  static_cast<unsigned>(curPage + 1), static_cast<unsigned>(pageCount));
+  } else {
+    std::snprintf(topLeft, sizeof(topLeft), "HOME");
+  }
+  gfx.setTextColor(kColorBlack);
+  gfx.setTextSize(2);
+  gfx.setCursor(16, y + 3);
+  gfx.print(topLeft);
+  drawModeTogglePill(board, y);
+  y += 38;
 
-  drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == connectIdx, connectIdx);
-  y += rowStep;
-  drawRow(board, y, "Settings", ">", g_selected_idx == settingsIdx, settingsIdx);
-  y += rowStep;
-  drawRow(board, y, "Device Info", ">", g_selected_idx == infoIdx, infoIdx);
+  if (g_settings.launcher_mode == LauncherViewMode::Card) {
+    const int16_t cardX = 16;
+    const int16_t cardW = w - 34;
+    const int16_t cardH = 86;
+    const int16_t gap   = 12;
+
+    for (size_t i = pageStart; i < pageEnd; ++i) {
+      const LauncherItem item = getLauncherItem(i);
+      const bool sel = (i == g_selected_idx);
+
+      // Subtle e-ink drop shadow
+      gfx.fillRect(cardX + 3, y + 3, cardW, cardH, kColorBlack);
+      gfx.fillRect(cardX, y, cardW, cardH, kColorWhite);
+      if (sel) {
+        gfx.drawRect(cardX, y, cardW, cardH, kColorBlack);
+        gfx.drawRect(cardX + 2, y + 2, cardW - 4, cardH - 4, kColorBlack);
+        gfx.fillRect(cardX, y, 8, cardH, kColorBlack);
+      } else {
+        gfx.drawRect(cardX, y, cardW, cardH, kColorBlack);
+      }
+
+      drawLauncherIcon(gfx, cardX + 18, y + 15, 56, item.icon, item.title[0]);
+
+      const int16_t tx = cardX + 88;
+      gfx.setTextColor(kColorBlack);
+      gfx.setTextSize(2);
+      gfx.setCursor(tx, y + 20);
+      gfx.print(item.title);
+
+      gfx.setTextSize(2);
+      gfx.setCursor(tx, y + 48);
+      gfx.print(item.subtitle);
+
+      if (item.badge != nullptr && item.badge[0] != '\0') {
+        int16_t x1 = 0, y1 = 0;
+        uint16_t tw = 0, th = 0;
+        gfx.setTextSize(2);
+        gfx.getTextBounds(item.badge, 0, 0, &x1, &y1, &tw, &th);
+        gfx.setCursor(cardX + cardW - static_cast<int16_t>(tw) - 14, y + 20);
+        gfx.print(item.badge);
+      }
+
+      registerRectHitBox(cardX, y, cardW, cardH, static_cast<int>(i));
+      y += cardH + gap;
+    }
+  } else {
+    // Thumbnail Grid (2 columns x 3 rows)
+    const int16_t gapX  = 16;
+    const int16_t gapY  = 14;
+    const int16_t tileW = (w - 36 - gapX) / 2;
+    const int16_t tileH = 186;
+
+    for (size_t i = pageStart; i < pageEnd; ++i) {
+      const size_t slot = i - pageStart;
+      const int16_t col = static_cast<int16_t>(slot % 2);
+      const int16_t row = static_cast<int16_t>(slot / 2);
+      const int16_t tx  = 16 + col * (tileW + gapX);
+      const int16_t ty  = y + row * (tileH + gapY);
+      const LauncherItem item = getLauncherItem(i);
+      const bool sel = (i == g_selected_idx);
+
+      gfx.fillRect(tx + 3, ty + 3, tileW, tileH, kColorBlack);
+      gfx.fillRect(tx, ty, tileW, tileH, kColorWhite);
+      if (sel) {
+        gfx.drawRect(tx, ty, tileW, tileH, kColorBlack);
+        gfx.drawRect(tx + 1, ty + 1, tileW - 2, tileH - 2, kColorBlack);
+        gfx.drawRect(tx + 2, ty + 2, tileW - 4, tileH - 4, kColorBlack);
+        gfx.fillRect(tx, ty, tileW, 8, kColorBlack);
+      } else {
+        gfx.drawRect(tx, ty, tileW, tileH, kColorBlack);
+      }
+
+      const int16_t iconSz = 76;
+      drawLauncherIcon(gfx, tx + (tileW - iconSz) / 2, ty + 22, iconSz,
+                       item.icon, item.title[0]);
+
+      gfx.setTextColor(kColorBlack);
+      drawTruncatedCentered(gfx, tx + tileW / 2, ty + 114, tileW - 16, item.title, 2);
+      drawTruncatedCentered(gfx, tx + tileW / 2, ty + 144, tileW - 16,
+                            (item.badge && item.badge[0] != '>') ? item.badge : item.subtitle, 1);
+
+      registerRectHitBox(tx, ty, tileW, tileH, static_cast<int>(i));
+    }
+  }
 
   drawFooter(board,
-             board.isTouchReady() ? "Tap row or UP/DN + OK" : "UP/DN: select   OK: open",
+             (pageCount > 1) ? "Tap item | Swipe L/R: page" : "Tap item or mode pill",
              "Hold UP: clear  OK: power menu");
 }
 
 // --- Settings Screen ---
 
-constexpr size_t kSettingsItemCount = 6;
+constexpr size_t kSettingsItemCount = 7;
 
 void drawSettings(BoardHal& board) {
   clearHitBoxes();
   board.clearBuffer();
   drawHeader(board, "Settings");
 
-  int16_t y = 84;
+  int16_t y = 80;
   const int16_t step = uiRowStep();
   char val[32];
 
   drawRow(board, y, "Font Size", SettingsStore::fontSizeLabel(g_settings.font_size_preset),
           g_selected_idx == 0, 0);
+  y += step;
+
+  drawRow(board, y, "Launcher UI", SettingsStore::launcherModeLabel(g_settings.launcher_mode),
+          g_selected_idx == 1, 1);
   y += step;
 
   if (g_settings.sleep_timeout_sec == 0) {
@@ -306,22 +600,22 @@ void drawSettings(BoardHal& board) {
     std::snprintf(val, sizeof(val), "%u min",
                   static_cast<unsigned>(g_settings.sleep_timeout_sec / 60));
   }
-  drawRow(board, y, "Timeout", val, g_selected_idx == 1, 1);
+  drawRow(board, y, "Timeout", val, g_selected_idx == 2, 2);
   y += step;
 
   drawRow(board, y, "Sleep", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
-          g_selected_idx == 2, 2);
+          g_selected_idx == 3, 3);
   y += step;
 
   SettingsStore::formatTimezoneLabel(g_settings.tz_offset_min, val, sizeof(val));
-  drawRow(board, y, "Clock & TZ", val, g_selected_idx == 3, 3);
+  drawRow(board, y, "Clock & TZ", val, g_selected_idx == 4, 4);
   y += step;
 
   drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
-          g_selected_idx == 4, 4);
+          g_selected_idx == 5, 5);
   y += step;
 
-  drawRow(board, y, "Back", "<", g_selected_idx == 5, 5);
+  drawRow(board, y, "Back", "<", g_selected_idx == 6, 6);
 
   drawFooter(board, "Tap / OK: change", "Swipe right / Hold UP: back");
 }
@@ -681,27 +975,31 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           forceFull = true;
           break;
         case 1:
-          g_settings.sleep_timeout_sec = SettingsStore::nextTimeoutPreset(g_settings.sleep_timeout_sec);
+          g_settings.launcher_mode = SettingsStore::nextLauncherMode(g_settings.launcher_mode);
           SettingsStore::save(g_settings);
           break;
         case 2:
+          g_settings.sleep_timeout_sec = SettingsStore::nextTimeoutPreset(g_settings.sleep_timeout_sec);
+          SettingsStore::save(g_settings);
+          break;
+        case 3:
           g_wallpaper_count = listCustomWallpapers(board, g_wallpapers, kMaxWallpapers);
           g_screen = OsScreen::WallpaperSettings;
           g_selected_idx = 0;
           forceFull = true;
           break;
-        case 3:
+        case 4:
           g_screen = OsScreen::ClockSettings;
           g_selected_idx = 0;
           forceFull = true;
           break;
-        case 4:
+        case 5:
           if (!board.isSdMounted()) {
             board.mountSd();
           }
           g_registry.scan(board);
           break;
-        case 5:
+        case 6:
           g_screen = OsScreen::Launcher;
           g_selected_idx = g_registry.count() + 1;
           forceFull = true;
@@ -721,7 +1019,7 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
       renderCurrentScreen(board);
     } else if (ev == LogicalEvent::Back) {
       g_screen = OsScreen::Settings;
-      g_selected_idx = 3;
+      g_selected_idx = 4;
       renderCurrentScreen(board, true);
     } else if (ev == LogicalEvent::Confirm) {
       bool forceFull = false;
@@ -752,7 +1050,7 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           break;
         case 7:
           g_screen = OsScreen::Settings;
-          g_selected_idx = 3;
+          g_selected_idx = 4;
           forceFull = true;
           break;
       }
@@ -772,7 +1070,7 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
       renderCurrentScreen(board);
     } else if (ev == LogicalEvent::Back) {
       g_screen = OsScreen::Settings;
-      g_selected_idx = 2;
+      g_selected_idx = 3;
       renderCurrentScreen(board, true);
     } else if (ev == LogicalEvent::Confirm) {
       if (g_selected_idx == 0) {
@@ -792,7 +1090,7 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
         renderCurrentScreen(board, false);
       } else {
         g_screen = OsScreen::Settings;
-        g_selected_idx = 2;
+        g_selected_idx = 3;
         renderCurrentScreen(board, true);
       }
     }
@@ -816,6 +1114,23 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
 }
 
 void handleTouch(BoardHal& board, const TouchEvent& tev) {
+  if (g_screen == OsScreen::Launcher &&
+      g_settings.launcher_mode != LauncherViewMode::List &&
+      (tev.gesture == TouchGesture::SwipeLeft || tev.gesture == TouchGesture::SwipeRight)) {
+    constexpr size_t kPerPage = 6;
+    const size_t total = launcherItemCount();
+    const size_t pageCount = (total + kPerPage - 1) / kPerPage;
+    if (pageCount > 1) {
+      const size_t curPage = g_selected_idx / kPerPage;
+      const size_t nextPage = (tev.gesture == TouchGesture::SwipeLeft)
+                                  ? ((curPage + 1) % pageCount)
+                                  : ((curPage == 0) ? (pageCount - 1) : (curPage - 1));
+      g_selected_idx = nextPage * kPerPage;
+      renderCurrentScreen(board, false);
+    }
+    return;
+  }
+
   if (tev.gesture == TouchGesture::SwipeRight) {
     if (g_screen != OsScreen::Launcher) {
       handleEvent(board, LogicalEvent::Back);
@@ -828,7 +1143,13 @@ void handleTouch(BoardHal& board, const TouchEvent& tev) {
       handleEvent(board, LogicalEvent::Back);
       return;
     }
-    const int hitIdx = findHitBox(tev.y);
+    const int hitIdx = findHitBox(tev.x, tev.y);
+    if (hitIdx == kHitToggleLauncher) {
+      g_settings.launcher_mode = SettingsStore::nextLauncherMode(g_settings.launcher_mode);
+      SettingsStore::save(g_settings);
+      renderCurrentScreen(board, true);
+      return;
+    }
     if (hitIdx >= 0) {
       g_selected_idx = static_cast<size_t>(hitIdx);
       handleEvent(board, LogicalEvent::Confirm);

@@ -45,6 +45,8 @@ void SettingsStore::load(SystemSettings& out) {
   prefs.getString("wifi_pass", out.wifi_pass, sizeof(out.wifi_pass));
   out.tz_offset_min     = prefs.getShort("tz_min", out.tz_offset_min);
   out.use_24h_clock     = prefs.getBool("clk_24h", out.use_24h_clock);
+  const uint8_t lm      = prefs.getUChar("lnch_mode", static_cast<uint8_t>(out.launcher_mode));
+  out.launcher_mode     = (lm <= 2) ? static_cast<LauncherViewMode>(lm) : LauncherViewMode::List;
   prefs.end();
 
   if (out.font_size_preset < 1 || out.font_size_preset > 3) {
@@ -69,6 +71,7 @@ void SettingsStore::save(const SystemSettings& s) {
   prefs.putString("wifi_pass", s.wifi_pass);
   prefs.putShort("tz_min", s.tz_offset_min);
   prefs.putBool("clk_24h", s.use_24h_clock);
+  prefs.putUChar("lnch_mode", static_cast<uint8_t>(s.launcher_mode));
   prefs.end();
   applyTimezone(s.tz_offset_min);
 }
@@ -93,6 +96,15 @@ const char* SettingsStore::wallpaperLabel(SleepWallpaperStyle style) {
   }
 }
 
+const char* SettingsStore::launcherModeLabel(LauncherViewMode mode) {
+  switch (mode) {
+    case LauncherViewMode::Card:      return "Card";
+    case LauncherViewMode::Thumbnail: return "Thumbnail";
+    case LauncherViewMode::List:
+    default:                          return "List";
+  }
+}
+
 uint16_t SettingsStore::nextTimeoutPreset(uint16_t current) {
   switch (current) {
     case 60:  return 180;
@@ -110,6 +122,11 @@ uint8_t SettingsStore::nextFontSizePreset(uint8_t current) {
 SleepWallpaperStyle SettingsStore::nextWallpaperStyle(SleepWallpaperStyle current) {
   const uint8_t next = (static_cast<uint8_t>(current) + 1) % 5;
   return static_cast<SleepWallpaperStyle>(next);
+}
+
+LauncherViewMode SettingsStore::nextLauncherMode(LauncherViewMode current) {
+  const uint8_t next = (static_cast<uint8_t>(current) + 1) % 3;
+  return static_cast<LauncherViewMode>(next);
 }
 
 int16_t SettingsStore::nextTimezonePreset(int16_t current) {
