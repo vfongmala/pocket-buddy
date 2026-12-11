@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// Pocket Buddy HostApi (v4 — backwards-compatible with Core v1, v2 & v3)
+// Pocket Buddy HostApi (v5 — backwards-compatible with Core v1..v4)
 //
 // Stable, plain-C ABI boundary between the Base OS (flash) and dynamically
 // loaded external .elf apps on microSD (/apps/<app-id>/bin/<arch>.elf).
@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define PB_HOST_API_VERSION 4u
+#define PB_HOST_API_VERSION 5u
 
 // Hardware capability flags (matches BoardCapabilities).
 #define PB_CAP_SD            (1u << 0)
@@ -255,6 +255,9 @@ typedef struct PbHostApi {
   bool    (*poll_touch)(PbTouchEvent* out);
   int64_t (*get_unix_time)(void);
   bool    (*get_local_time)(PbDateTime* out);
+
+  // --- File Deletion (appended in v5) ---
+  bool    (*file_remove)(const char* path);
 } PbHostApi;
 
 // Symbol exported by Base OS to external .elf apps via esp_elf_register_symbol().
