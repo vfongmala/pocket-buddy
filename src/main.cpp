@@ -31,6 +31,8 @@ enum class OsScreen : uint8_t {
   ClockSettings,
   ProfileSettings,
   ProfileDetail,
+  WifiSettings,
+  WifiScan,
   WallpaperSettings,
   WallpaperPreview,
   OptionPicker,
@@ -57,10 +59,17 @@ struct RectHitBox {
 constexpr uint32_t kActivePollWindowMs = 2000;
 constexpr size_t   kMaxHitBoxes        = 24;
 constexpr size_t   kMaxWallpapers      = 8;
+constexpr size_t   kMaxWifiNetworks    = 8;
 constexpr int      kHitPickerPrev      = -201;
 constexpr int      kHitPickerNext      = -202;
 constexpr int      kHitPickerCancel    = -203;
 constexpr int      kHitPickerSave      = -204;
+
+struct ScannedWifi {
+  char    ssid[33] = {};
+  int32_t rssi     = -100;
+  bool    is_open  = false;
+};
 
 SystemSettings g_settings;
 AppRegistry    g_registry;
@@ -74,6 +83,8 @@ RectHitBox     g_hit_boxes[kMaxHitBoxes];
 size_t         g_hit_box_count = 0;
 WallpaperEntry g_wallpapers[kMaxWallpapers];
 size_t         g_wallpaper_count = 0;
+ScannedWifi    g_wifi_list[kMaxWifiNetworks];
+size_t         g_wifi_count    = 0;
 PickerKind     g_picker_kind   = PickerKind::LauncherMode;
 OsScreen       g_picker_return_screen = OsScreen::Settings;
 size_t         g_picker_return_idx    = 0;
@@ -599,7 +610,7 @@ void drawSettings(BoardHal& board) {
   drawRow(board, y, "Profiles", ">", g_selected_idx == 3, 3);
   y += step;
 
-  drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == 4, 4);
+  drawRow(board, y, "Wi-Fi", ">", g_selected_idx == 4, 4);
   y += step;
 
   drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
@@ -1307,6 +1318,197 @@ void drawProfileDetail(BoardHal& board) {
   drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
 }
 
+// --- Wi-Fi Screens ---
+
+constexpr size_t kWifiSettingsItemCount = 4;
+
+void drawWifiSettings(BoardHal& board) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, "Wi-Fi");
+
+  int16_t y = 70;
+  gfx.drawRect(16, y, w - 32, 62, kColorBlack);
+  gfx.setTextColor(kColorBlack);
+  gfx.setTextSize(2);
+  gfx.setCursor(28, y + 12);
+  gfx.print("Saved: ");
+  gfx.print(g_settings.wifi_ssid[0] ? g_settings.wifi_ssid : "(none)");
+  if (g_notice[0] != '\0') {
+    gfx.setCursor(28, y + 38);
+    gfx.print(g_notice);
+  }
+  y += 78;
+
+  const int16_t step = uiRowStep();
+  drawRow(board, y, "Scan Networks", ">", g_selected_idx == 0, 0);
+  y += step;
+  drawRow(board, y, "Connect Mode (Web UI)", ">", g_selected_idx == 1, 1);
+  y += step;
+  drawRow(board, y, "Forget Saved Wi-Fi", g_settings.wifi_ssid[0] ? "Clear" : "--",
+          g_selected_idx == 2, 2);
+  y += step;
+  drawRow(board, y, "Back", "<", g_selected_idx == 3, 3);
+
+  drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
+}
+
+void scanWifiNetworks(BoardHal& board) {
+  Adafruit_GFX& gfx = board.gfx();
+  board.clearBuffer();
+  drawHeader(board, "Wi-Fi Scan");
+  gfx.setTextColor(kColorBlack);
+  gfx.setTextSize(2);
+  gfx.setCursor(24, 120);
+  gfx.print("Scanning 2.4 GHz Wi-Fi...");
+  board.refresh(false);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true);
+  delay(80);
+  const int found = WiFi.scanNetworks(/*async=*/false, /*show_hidden=*/false);
+
+  g_wifi_count = 0;
+  for (int i = 0; i < found; ++i) {
+    const String ssid = WiFi.SSID(i);
+    if (ssid.isEmpty()) continue;
+    const int32_t rssi = WiFi.RSSI(i);
+    const bool isOpen = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN);
+
+    // Deduplicate by SSID keeping strongest signal.
+    bool dup = false;
+    for (size_t j = 0; j < g_wifi_count; ++j) {
+      if (std::strcmp(g_wifi_list[j].ssid, ssid.c_str()) == 0) {
+        if (rssi > g_wifi_list[j].rssi) {
+          g_wifi_list[j].rssi = rssi;
+        }
+        dup = true;
+        break;
+      }
+    }
+    if (!dup && g_wifi_count < kMaxWifiNetworks) {
+      std::strncpy(g_wifi_list[g_wifi_count].ssid, ssid.c_str(),
+                   sizeof(g_wifi_list[g_wifi_count].ssid) - 1);
+      g_wifi_list[g_wifi_count].ssid[sizeof(g_wifi_list[g_wifi_count].ssid) - 1] = '\0';
+      g_wifi_list[g_wifi_count].rssi    = rssi;
+      g_wifi_list[g_wifi_count].is_open = isOpen;
+      ++g_wifi_count;
+    }
+  }
+  WiFi.scanDelete();
+  WiFi.mode(WIFI_OFF);
+}
+
+size_t wifiScanItemCount() {
+  return g_wifi_count + 2;  // networks + Rescan + Back
+}
+
+void drawKeyIcon(Adafruit_GFX& gfx, int16_t x, int16_t cy) {
+  // Key bow (ring) on left + horizontal shaft + two teeth
+  gfx.drawCircle(x + 5, cy, 5, kColorBlack);
+  gfx.drawCircle(x + 5, cy, 4, kColorBlack);
+  gfx.fillRect(x + 10, cy - 1, 13, 3, kColorBlack);
+  gfx.fillRect(x + 16, cy + 2, 2, 4, kColorBlack);
+  gfx.fillRect(x + 20, cy + 2, 2, 5, kColorBlack);
+}
+
+void drawWifiSignalBars(Adafruit_GFX& gfx, int16_t x, int16_t bottomY, int32_t rssi) {
+  int bars = 1;
+  if (rssi >= -55)      bars = 4;
+  else if (rssi >= -67) bars = 3;
+  else if (rssi >= -78) bars = 2;
+  for (int b = 0; b < 4; ++b) {
+    const int16_t bh = 5 + b * 4;
+    const int16_t bx = x + b * 6;
+    const int16_t by = bottomY - bh;
+    if (b < bars) {
+      gfx.fillRect(bx, by, 4, bh, kColorBlack);
+    } else {
+      gfx.drawRect(bx, by, 4, bh, kColorBlack);
+    }
+  }
+}
+
+void drawWifiScan(BoardHal& board) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, "Select Wi-Fi");
+
+  int16_t y = 72;
+  const int16_t step = uiRowStep();
+  const int16_t rowH = uiRowHeight();
+
+  if (g_wifi_count == 0) {
+    gfx.drawRect(16, y, w - 32, 52, kColorBlack);
+    gfx.setTextColor(kColorBlack);
+    gfx.setTextSize(2);
+    gfx.setCursor(28, y + 18);
+    gfx.print("No 2.4 GHz networks found.");
+    y += 66;
+  } else {
+    for (size_t i = 0; i < g_wifi_count; ++i) {
+      drawRow(board, y, g_wifi_list[i].ssid, "", g_selected_idx == i, i);
+      const int16_t cy = y + rowH / 2;
+      drawWifiSignalBars(gfx, w - 50, cy + 8, g_wifi_list[i].rssi);
+      if (!g_wifi_list[i].is_open) {
+        drawKeyIcon(gfx, w - 84, cy);
+      }
+      y += step;
+    }
+    y += 6;
+  }
+
+  drawRow(board, y, "Rescan", ">", g_selected_idx == g_wifi_count, g_wifi_count);
+  y += step;
+  drawRow(board, y, "Back", "<", g_selected_idx == g_wifi_count + 1, g_wifi_count + 1);
+
+  drawFooter(board, "Tap network to connect", "Swipe right / Hold UP: back");
+}
+
+void connectAndSaveWifi(BoardHal& board, const char* ssid, const char* pass) {
+  Adafruit_GFX& gfx = board.gfx();
+  board.clearBuffer();
+  drawHeader(board, "Wi-Fi");
+  gfx.setTextColor(kColorBlack);
+  gfx.setTextSize(2);
+  gfx.setCursor(24, 120);
+  gfx.print("Connecting to ");
+  gfx.print(ssid);
+  gfx.print("...");
+  board.refresh(false);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, pass);
+  const uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < 10000u) {
+    delay(100);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    const String ip = WiFi.localIP().toString();
+    std::strncpy(g_settings.wifi_ssid, ssid, sizeof(g_settings.wifi_ssid) - 1);
+    g_settings.wifi_ssid[sizeof(g_settings.wifi_ssid) - 1] = '\0';
+    std::strncpy(g_settings.wifi_pass, pass, sizeof(g_settings.wifi_pass) - 1);
+    g_settings.wifi_pass[sizeof(g_settings.wifi_pass) - 1] = '\0';
+    SettingsStore::save(g_settings);
+    SettingsStore::syncTimeViaNtp(board, g_settings, 3500);
+    char msg[64];
+    std::snprintf(msg, sizeof(msg), "Connected: %s", ip.c_str());
+    setNotice(msg);
+  } else {
+    setNotice("Connect failed (check password)");
+  }
+
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+}
+
 void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
   switch (g_screen) {
     case OsScreen::Settings:           drawSettings(board);           break;
@@ -1315,6 +1517,8 @@ void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
     case OsScreen::ClockSettings:      drawClockSettings(board);      break;
     case OsScreen::ProfileSettings:    drawProfileSettings(board);    break;
     case OsScreen::ProfileDetail:      drawProfileDetail(board);      break;
+    case OsScreen::WifiSettings:       drawWifiSettings(board);       break;
+    case OsScreen::WifiScan:           drawWifiScan(board);           break;
     case OsScreen::WallpaperSettings:  drawWallpaperSettings(board);  break;
     case OsScreen::OptionPicker:       drawOptionPicker(board);       break;
     case OsScreen::WallpaperPreview:
@@ -1456,10 +1660,8 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           forceFull = true;
           break;
         case 4:
-          ConnectMode::run(board, g_settings, g_registry);
-          g_screen = OsScreen::Settings;
-          g_selected_idx = 4;
-          g_last_act_ms = millis();
+          g_screen = OsScreen::WifiSettings;
+          g_selected_idx = 0;
           forceFull = true;
           break;
         case 5:
@@ -1747,6 +1949,92 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
         renderCurrentScreen(board, true);
       } else if (g_selected_idx == backIdx) {
         g_screen = OsScreen::ProfileSettings;
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      }
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::WifiSettings) {
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (kWifiSettingsItemCount - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % kWifiSettingsItemCount;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::Settings;
+      g_selected_idx = 4;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      switch (g_selected_idx) {
+        case 0:
+          scanWifiNetworks(board);
+          g_screen = OsScreen::WifiScan;
+          g_selected_idx = 0;
+          renderCurrentScreen(board, true);
+          break;
+        case 1:
+          ConnectMode::run(board, g_settings, g_registry);
+          g_screen = OsScreen::WifiSettings;
+          g_selected_idx = 1;
+          g_last_act_ms = millis();
+          renderCurrentScreen(board, true);
+          break;
+        case 2:
+          if (g_settings.wifi_ssid[0] != '\0') {
+            g_settings.wifi_ssid[0] = '\0';
+            g_settings.wifi_pass[0] = '\0';
+            SettingsStore::save(g_settings);
+            setNotice("Cleared saved Wi-Fi");
+          }
+          renderCurrentScreen(board, false);
+          break;
+        case 3:
+          g_screen = OsScreen::Settings;
+          g_selected_idx = 4;
+          renderCurrentScreen(board, true);
+          break;
+      }
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::WifiScan) {
+    const size_t total = wifiScanItemCount();
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (total - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % total;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::WifiSettings;
+      g_selected_idx = 0;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      if (g_selected_idx < g_wifi_count) {
+        const ScannedWifi& net = g_wifi_list[g_selected_idx];
+        char passBuf[65] = {};
+        bool proceed = true;
+        if (!net.is_open) {
+          char kbTitle[48];
+          std::snprintf(kbTitle, sizeof(kbTitle), "Pass: %s", net.ssid);
+          proceed = showTouchKeyboard(board, kbTitle, "", passBuf, sizeof(passBuf), false);
+        }
+        if (proceed) {
+          connectAndSaveWifi(board, net.ssid, passBuf);
+          g_screen = OsScreen::WifiSettings;
+          g_selected_idx = 0;
+        }
+        renderCurrentScreen(board, true);
+      } else if (g_selected_idx == g_wifi_count) {
+        scanWifiNetworks(board);
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      } else {
+        g_screen = OsScreen::WifiSettings;
         g_selected_idx = 0;
         renderCurrentScreen(board, true);
       }
