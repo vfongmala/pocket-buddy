@@ -25,10 +25,22 @@ using namespace pocketbuddy;
 enum class OsScreen : uint8_t {
   Launcher = 0,
   Settings,
+  DisplaySettings,
+  SleepPowerSettings,
   ClockSettings,
   WallpaperSettings,
   WallpaperPreview,
+  OptionPicker,
   DeviceInfo,
+};
+
+enum class PickerKind : uint8_t {
+  LauncherMode = 0,
+  FontSize,
+  Timeout,
+  WallpaperStyle,
+  Timezone,
+  ClockFormat,
 };
 
 struct RectHitBox {
@@ -42,7 +54,10 @@ struct RectHitBox {
 constexpr uint32_t kActivePollWindowMs = 2000;
 constexpr size_t   kMaxHitBoxes        = 24;
 constexpr size_t   kMaxWallpapers      = 8;
-constexpr int      kHitToggleLauncher  = -100;
+constexpr int      kHitPickerPrev      = -201;
+constexpr int      kHitPickerNext      = -202;
+constexpr int      kHitPickerCancel    = -203;
+constexpr int      kHitPickerSave      = -204;
 
 SystemSettings g_settings;
 AppRegistry    g_registry;
@@ -56,6 +71,9 @@ RectHitBox     g_hit_boxes[kMaxHitBoxes];
 size_t         g_hit_box_count = 0;
 WallpaperEntry g_wallpapers[kMaxWallpapers];
 size_t         g_wallpaper_count = 0;
+PickerKind     g_picker_kind   = PickerKind::LauncherMode;
+OsScreen       g_picker_return_screen = OsScreen::Settings;
+size_t         g_picker_return_idx    = 0;
 
 void clearHitBoxes() {
   g_hit_box_count = 0;
@@ -236,8 +254,8 @@ struct LauncherItem {
 };
 
 size_t launcherItemCount() {
-  // All discovered SD apps + 3 built-in Base OS items ("Connect (Wi-Fi)", "Settings", "Device Info").
-  return g_registry.count() + 3;
+  // All discovered SD apps + 1 built-in Base OS item ("Settings").
+  return g_registry.count() + 1;
 }
 
 LauncherItem getLauncherItem(size_t idx) {
@@ -256,14 +274,7 @@ LauncherItem getLauncherItem(size_t idx) {
         ic,
     };
   }
-  const size_t sysIdx = idx - g_registry.count();
-  if (sysIdx == 0) {
-    return LauncherItem{"Connect (Wi-Fi)", "Web UI, Files & OTA", ">", LauncherIcon::Wifi};
-  }
-  if (sysIdx == 1) {
-    return LauncherItem{"Settings", "Display, Clock, Sleep", ">", LauncherIcon::Settings};
-  }
-  return LauncherItem{"Device Info", "Hardware & Battery", ">", LauncherIcon::Info};
+  return LauncherItem{"Settings", "Display, Sleep, Wi-Fi, Info", ">", LauncherIcon::Settings};
 }
 
 void drawLauncherIcon(Adafruit_GFX& gfx, int16_t x, int16_t y, int16_t sz,
@@ -316,7 +327,11 @@ void drawLauncherIcon(Adafruit_GFX& gfx, int16_t x, int16_t y, int16_t sz,
     case LauncherIcon::Settings: {
       const int16_t barW = (sz * 62) / 100;
       const int16_t bx   = cx - barW / 2;
-      const int16_t offsets[3] = {barW / 4, (barW * 3) / 4, barW / 2};
+      const int16_t offsets[3] = {
+          static_cast<int16_t>(barW / 4),
+          static_cast<int16_t>((barW * 3) / 4),
+          static_cast<int16_t>(barW / 2),
+      };
       for (int i = 0; i < 3; ++i) {
         const int16_t ly = cy - 12 + i * 12;
         gfx.fillRect(bx, ly, barW, 2, kColorBlack);
@@ -346,26 +361,6 @@ void drawLauncherIcon(Adafruit_GFX& gfx, int16_t x, int16_t y, int16_t sz,
       break;
     }
   }
-}
-
-void drawModeTogglePill(BoardHal& board, int16_t y) {
-  Adafruit_GFX& gfx = board.gfx();
-  const int16_t w = static_cast<int16_t>(board.screenWidth());
-  char label[24];
-  std::snprintf(label, sizeof(label), "[%s]",
-                SettingsStore::launcherModeLabel(g_settings.launcher_mode));
-  gfx.setTextSize(2);
-  gfx.setTextColor(kColorBlack);
-  int16_t x1 = 0, y1 = 0;
-  uint16_t tw = 0, th = 0;
-  gfx.getTextBounds(label, 0, 0, &x1, &y1, &tw, &th);
-  const int16_t pillW = static_cast<int16_t>(tw) + 18;
-  const int16_t pillH = 30;
-  const int16_t pillX = w - pillW - 16;
-  gfx.drawRect(pillX, y - 4, pillW, pillH, kColorBlack);
-  gfx.setCursor(pillX + 9, y + 3);
-  gfx.print(label);
-  registerRectHitBox(pillX - 6, y - 8, pillW + 12, pillH + 8, kHitToggleLauncher);
 }
 
 void drawTruncatedCentered(Adafruit_GFX& gfx, int16_t cx, int16_t y, int16_t maxW,
@@ -420,8 +415,7 @@ void drawLauncher(BoardHal& board) {
     gfx.setTextSize(sz);
     gfx.setCursor(16, y);
     gfx.print("APPS");
-    drawModeTogglePill(board, y);
-    y += lineStep + 6;
+    y += lineStep + 4;
 
     if (g_registry.count() == 0) {
       const int16_t boxH = lineStep * 2 + 24;
@@ -446,18 +440,11 @@ void drawLauncher(BoardHal& board) {
     gfx.print("SYSTEM");
     y += lineStep;
 
-    const size_t connectIdx  = g_registry.count();
-    const size_t settingsIdx = g_registry.count() + 1;
-    const size_t infoIdx     = g_registry.count() + 2;
-
-    drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == connectIdx, connectIdx);
-    y += rowStep;
+    const size_t settingsIdx = g_registry.count();
     drawRow(board, y, "Settings", ">", g_selected_idx == settingsIdx, settingsIdx);
-    y += rowStep;
-    drawRow(board, y, "Device Info", ">", g_selected_idx == infoIdx, infoIdx);
 
     drawFooter(board,
-               board.isTouchReady() ? "Tap row or [List] to switch" : "UP/DN: select   OK: open",
+               board.isTouchReady() ? "Tap item or UP/DN + OK" : "UP/DN: select   OK: open",
                "Hold UP: clear  OK: power menu");
     return;
   }
@@ -469,19 +456,18 @@ void drawLauncher(BoardHal& board) {
   const size_t pageStart = curPage * kPerPage;
   const size_t pageEnd   = (pageStart + kPerPage < total) ? (pageStart + kPerPage) : total;
 
-  char topLeft[32];
   if (pageCount > 1) {
+    char topLeft[32];
     std::snprintf(topLeft, sizeof(topLeft), "HOME (%u/%u)",
                   static_cast<unsigned>(curPage + 1), static_cast<unsigned>(pageCount));
+    gfx.setTextColor(kColorBlack);
+    gfx.setTextSize(2);
+    gfx.setCursor(16, y + 3);
+    gfx.print(topLeft);
+    y += 32;
   } else {
-    std::snprintf(topLeft, sizeof(topLeft), "HOME");
+    y += 6;
   }
-  gfx.setTextColor(kColorBlack);
-  gfx.setTextSize(2);
-  gfx.setCursor(16, y + 3);
-  gfx.print(topLeft);
-  drawModeTogglePill(board, y);
-  y += 38;
 
   if (g_settings.launcher_mode == LauncherViewMode::Card) {
     const int16_t cardX = 16;
@@ -569,13 +555,15 @@ void drawLauncher(BoardHal& board) {
   }
 
   drawFooter(board,
-             (pageCount > 1) ? "Tap item | Swipe L/R: page" : "Tap item or mode pill",
+             (pageCount > 1) ? "Tap item | Swipe L/R: page" : "Tap item or UP/DN + OK",
              "Hold UP: clear  OK: power menu");
 }
 
-// --- Settings Screen ---
+// --- Settings Screen (Grouped) ---
 
-constexpr size_t kSettingsItemCount = 7;
+constexpr size_t kSettingsItemCount      = 7;
+constexpr size_t kDisplayItemCount       = 3;
+constexpr size_t kSleepPowerItemCount    = 3;
 
 void drawSettings(BoardHal& board) {
   clearHitBoxes();
@@ -584,15 +572,60 @@ void drawSettings(BoardHal& board) {
 
   int16_t y = 80;
   const int16_t step = uiRowStep();
-  char val[32];
 
-  drawRow(board, y, "Font Size", SettingsStore::fontSizeLabel(g_settings.font_size_preset),
+  drawRow(board, y, "Display & UI", ">", g_selected_idx == 0, 0);
+  y += step;
+
+  drawRow(board, y, "Sleep & Power", ">", g_selected_idx == 1, 1);
+  y += step;
+
+  drawRow(board, y, "Date & Time", ">", g_selected_idx == 2, 2);
+  y += step;
+
+  drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == 3, 3);
+  y += step;
+
+  drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
+          g_selected_idx == 4, 4);
+  y += step;
+
+  drawRow(board, y, "Device Info", ">", g_selected_idx == 5, 5);
+  y += step;
+
+  drawRow(board, y, "Back", "<", g_selected_idx == 6, 6);
+
+  drawFooter(board, "Tap / OK: open", "Swipe right / Hold UP: back");
+}
+
+void drawDisplaySettings(BoardHal& board) {
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, "Display & UI");
+
+  int16_t y = 84;
+  const int16_t step = uiRowStep();
+
+  drawRow(board, y, "Launcher UI", SettingsStore::launcherModeLabel(g_settings.launcher_mode),
           g_selected_idx == 0, 0);
   y += step;
 
-  drawRow(board, y, "Launcher UI", SettingsStore::launcherModeLabel(g_settings.launcher_mode),
+  drawRow(board, y, "Font Size", SettingsStore::fontSizeLabel(g_settings.font_size_preset),
           g_selected_idx == 1, 1);
   y += step;
+
+  drawRow(board, y, "Back", "<", g_selected_idx == 2, 2);
+
+  drawFooter(board, "Tap / OK: change", "Swipe right / Hold UP: back");
+}
+
+void drawSleepPowerSettings(BoardHal& board) {
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, "Sleep & Power");
+
+  int16_t y = 84;
+  const int16_t step = uiRowStep();
+  char val[32];
 
   if (g_settings.sleep_timeout_sec == 0) {
     std::strncpy(val, "Never", sizeof(val));
@@ -600,22 +633,14 @@ void drawSettings(BoardHal& board) {
     std::snprintf(val, sizeof(val), "%u min",
                   static_cast<unsigned>(g_settings.sleep_timeout_sec / 60));
   }
-  drawRow(board, y, "Timeout", val, g_selected_idx == 2, 2);
+  drawRow(board, y, "Timeout", val, g_selected_idx == 0, 0);
   y += step;
 
-  drawRow(board, y, "Sleep", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
-          g_selected_idx == 3, 3);
+  drawRow(board, y, "Wallpaper", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
+          g_selected_idx == 1, 1);
   y += step;
 
-  SettingsStore::formatTimezoneLabel(g_settings.tz_offset_min, val, sizeof(val));
-  drawRow(board, y, "Clock & TZ", val, g_selected_idx == 4, 4);
-  y += step;
-
-  drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
-          g_selected_idx == 5, 5);
-  y += step;
-
-  drawRow(board, y, "Back", "<", g_selected_idx == 6, 6);
+  drawRow(board, y, "Back", "<", g_selected_idx == 2, 2);
 
   drawFooter(board, "Tap / OK: change", "Swipe right / Hold UP: back");
 }
@@ -630,7 +655,7 @@ void drawClockSettings(BoardHal& board) {
 
   clearHitBoxes();
   board.clearBuffer();
-  drawHeader(board, "Clock & Timezone");
+  drawHeader(board, "Date & Time");
 
   int16_t y = 68;
   char dtBuf[32];
@@ -843,20 +868,352 @@ void drawDeviceInfo(BoardHal& board) {
   drawFooter(board, "Tap / OK / Hold UP: back", "Hold OK: sleep / power off");
 }
 
+// --- Reusable Full-List Option Picker ---
+
+constexpr size_t   kPickerPerPage = 8;
+constexpr int16_t  kTzPresets[]   = {
+    -720, -660, -600, -540, -480, -420, -360, -300, -240, -180, -120, -60,
+    0, 60, 120, 180, 240, 300, 330, 360, 420, 480, 540, 570, 600, 630, 660, 720, 780, 840};
+constexpr uint16_t kTimeoutPresets[] = {60, 180, 300, 600, 0};
+
+size_t pickerOptionCount(PickerKind kind) {
+  switch (kind) {
+    case PickerKind::LauncherMode:   return 3;
+    case PickerKind::FontSize:       return 3;
+    case PickerKind::Timeout:        return sizeof(kTimeoutPresets) / sizeof(kTimeoutPresets[0]);
+    case PickerKind::WallpaperStyle: return 5;
+    case PickerKind::Timezone:       return sizeof(kTzPresets) / sizeof(kTzPresets[0]);
+    case PickerKind::ClockFormat:    return 2;
+    default:                         return 0;
+  }
+}
+
+const char* pickerTitle(PickerKind kind) {
+  switch (kind) {
+    case PickerKind::LauncherMode:   return "Launcher UI";
+    case PickerKind::FontSize:       return "Font Size";
+    case PickerKind::Timeout:        return "Sleep Timeout";
+    case PickerKind::WallpaperStyle: return "Wallpaper Style";
+    case PickerKind::Timezone:       return "Timezone";
+    case PickerKind::ClockFormat:    return "Clock Format";
+    default:                         return "Select";
+  }
+}
+
+size_t pickerCurrentIndex(PickerKind kind) {
+  switch (kind) {
+    case PickerKind::LauncherMode:
+      return static_cast<size_t>(g_settings.launcher_mode);
+    case PickerKind::FontSize:
+      return (g_settings.font_size_preset >= 1 && g_settings.font_size_preset <= 3)
+                 ? static_cast<size_t>(g_settings.font_size_preset - 1)
+                 : 1;
+    case PickerKind::Timeout:
+      for (size_t i = 0; i < pickerOptionCount(kind); ++i) {
+        if (kTimeoutPresets[i] == g_settings.sleep_timeout_sec) return i;
+      }
+      return 2;
+    case PickerKind::WallpaperStyle:
+      return static_cast<size_t>(g_settings.sleep_wallpaper);
+    case PickerKind::Timezone:
+      for (size_t i = 0; i < pickerOptionCount(kind); ++i) {
+        if (kTzPresets[i] == g_settings.tz_offset_min) return i;
+      }
+      return 12;  // UTC+00:00
+    case PickerKind::ClockFormat:
+      return g_settings.use_24h_clock ? 0 : 1;
+    default:
+      return 0;
+  }
+}
+
+void pickerOptionLabel(PickerKind kind, size_t idx, char* buf, size_t len) {
+  switch (kind) {
+    case PickerKind::LauncherMode:
+      std::snprintf(buf, len, "%s",
+                    SettingsStore::launcherModeLabel(static_cast<LauncherViewMode>(idx)));
+      break;
+    case PickerKind::FontSize:
+      std::snprintf(buf, len, "%s",
+                    SettingsStore::fontSizeLabel(static_cast<uint8_t>(idx + 1)));
+      break;
+    case PickerKind::Timeout: {
+      const uint16_t s = kTimeoutPresets[idx];
+      if (s == 0) {
+        std::snprintf(buf, len, "Never");
+      } else {
+        std::snprintf(buf, len, "%u min", static_cast<unsigned>(s / 60));
+      }
+      break;
+    }
+    case PickerKind::WallpaperStyle:
+      std::snprintf(buf, len, "%s",
+                    SettingsStore::wallpaperLabel(static_cast<SleepWallpaperStyle>(idx)));
+      break;
+    case PickerKind::Timezone:
+      SettingsStore::formatTimezoneLabel(kTzPresets[idx], buf, len);
+      break;
+    case PickerKind::ClockFormat:
+      std::snprintf(buf, len, "%s", (idx == 0) ? "24-hour (17:30)" : "12-hour (5:30p)");
+      break;
+    default:
+      buf[0] = '\0';
+      break;
+  }
+}
+
+void applyPickerSelection(PickerKind kind, size_t idx) {
+  switch (kind) {
+    case PickerKind::LauncherMode:
+      g_settings.launcher_mode = static_cast<LauncherViewMode>(idx);
+      SettingsStore::save(g_settings);
+      break;
+    case PickerKind::FontSize:
+      g_settings.font_size_preset = static_cast<uint8_t>(idx + 1);
+      SettingsStore::save(g_settings);
+      AppRuntime::syncSettings(g_settings);
+      break;
+    case PickerKind::Timeout:
+      g_settings.sleep_timeout_sec = kTimeoutPresets[idx];
+      SettingsStore::save(g_settings);
+      break;
+    case PickerKind::WallpaperStyle:
+      g_settings.sleep_wallpaper = static_cast<SleepWallpaperStyle>(idx);
+      SettingsStore::save(g_settings);
+      break;
+    case PickerKind::Timezone:
+      g_settings.tz_offset_min = kTzPresets[idx];
+      SettingsStore::save(g_settings);
+      break;
+    case PickerKind::ClockFormat:
+      g_settings.use_24h_clock = (idx == 0);
+      SettingsStore::save(g_settings);
+      break;
+  }
+}
+
+void openOptionPicker(PickerKind kind, OsScreen returnScreen, size_t returnIdx) {
+  g_picker_kind          = kind;
+  g_picker_return_screen = returnScreen;
+  g_picker_return_idx    = returnIdx;
+  g_screen               = OsScreen::OptionPicker;
+  g_selected_idx         = pickerCurrentIndex(kind);
+}
+
+bool pickerHasPreview(PickerKind kind) {
+  return kind == PickerKind::LauncherMode || kind == PickerKind::FontSize;
+}
+
+void drawPickerPreviewBox(BoardHal& board, PickerKind kind, size_t previewIdx, int16_t y, int16_t h) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+  const int16_t bx = 16;
+  const int16_t bw = w - 32;
+
+  gfx.drawRect(bx, y, bw, h, kColorBlack);
+  gfx.fillRect(bx, y, bw, 28, kColorBlack);
+  gfx.setTextColor(kColorWhite);
+  gfx.setTextSize(2);
+  gfx.setCursor(bx + 12, y + 6);
+  gfx.print("PREVIEW");
+  gfx.setTextColor(kColorBlack);
+
+  const int16_t ix = bx + 16;
+  const int16_t iy = y + 40;
+  const int16_t iw = bw - 32;
+  const int16_t ih = h - 52;
+
+  if (kind == PickerKind::FontSize) {
+    const uint8_t sz = static_cast<uint8_t>(previewIdx + 1);
+    const int16_t rowH = (sz == 1) ? 34 : ((sz == 3) ? 54 : 44);
+    const int16_t textY = iy + (rowH - static_cast<int16_t>(sz * 8)) / 2;
+
+    gfx.drawRect(ix, iy, iw, rowH, kColorBlack);
+    gfx.drawRect(ix + 2, iy + 2, iw - 4, rowH - 4, kColorBlack);
+    gfx.fillRect(ix, iy, 8, rowH, kColorBlack);
+    gfx.setTextSize(sz);
+    gfx.setCursor(ix + 18, textY);
+    gfx.print("> E-Reader");
+
+    const int16_t lineY = iy + rowH + 18;
+    gfx.setCursor(ix, lineY);
+    gfx.print("Aa Bb Cc 123");
+    if (lineY + static_cast<int16_t>(sz * 10) + 12 < iy + ih) {
+      gfx.setCursor(ix, lineY + static_cast<int16_t>(sz * 10) + 8);
+      gfx.print("Sample menu text");
+    }
+    return;
+  }
+
+  // LauncherMode live preview using the device's real installed apps + Settings
+  const auto mode = static_cast<LauncherViewMode>(previewIdx);
+  const size_t totalItems = launcherItemCount();
+  if (mode == LauncherViewMode::List) {
+    const int16_t rh = 34;
+    int16_t ry = iy;
+    for (size_t i = 0; i < totalItems && (ry + rh) <= (iy + ih); ++i) {
+      const LauncherItem item = getLauncherItem(i);
+      gfx.drawRect(ix, ry, iw, rh, kColorBlack);
+      if (i == 0) {
+        gfx.fillRect(ix, ry, 6, rh, kColorBlack);
+      }
+      gfx.setTextSize(2);
+      gfx.setCursor(ix + 14, ry + 9);
+      gfx.print(item.title);
+      ry += rh + 8;
+    }
+  } else if (mode == LauncherViewMode::Card) {
+    const int16_t ch = (ih >= 270) ? 78 : 54;
+    const int16_t isz = (ch >= 70) ? 52 : 36;
+    int16_t cy = iy;
+    for (size_t i = 0; i < totalItems && (cy + ch) <= (iy + ih); ++i) {
+      const LauncherItem item = getLauncherItem(i);
+      gfx.fillRect(ix + 2, cy + 2, iw - 2, ch, kColorBlack);
+      gfx.fillRect(ix, cy, iw - 2, ch, kColorWhite);
+      gfx.drawRect(ix, cy, iw - 2, ch, kColorBlack);
+      if (i == 0) {
+        gfx.fillRect(ix, cy, 6, ch, kColorBlack);
+      }
+      drawLauncherIcon(gfx, ix + 14, cy + (ch - isz) / 2, isz, item.icon, item.title[0]);
+      const int16_t tx = ix + 14 + isz + 14;
+      gfx.setTextSize(2);
+      gfx.setCursor(tx, cy + (ch >= 70 ? 16 : 8));
+      gfx.print(item.title);
+      gfx.setTextSize((ch >= 70) ? 2 : 1);
+      gfx.setCursor(tx, cy + (ch >= 70 ? 44 : 32));
+      gfx.print(item.subtitle);
+      cy += ch + 12;
+    }
+  } else {
+    // Thumbnail Grid (2x2 proportional preview using real installed apps)
+    const int16_t gap = 14;
+    const int16_t tw = (iw - gap) / 2;
+    const int16_t th = (ih - gap) / 2;
+    const uint8_t titleSz = (th >= 120) ? 2 : 1;
+    int16_t isz = static_cast<int16_t>((th * 44) / 100);
+    if (isz > 72) isz = 72;
+    if (isz < 34) isz = 34;
+    const int16_t textH = static_cast<int16_t>(titleSz * 8);
+    const int16_t blockH = isz + 14 + textH;
+    const int16_t topPad = (th > blockH) ? static_cast<int16_t>((th - blockH) / 2) : 8;
+    const size_t maxTiles = (totalItems < 4) ? totalItems : 4;
+
+    for (size_t i = 0; i < maxTiles; ++i) {
+      const LauncherItem item = getLauncherItem(i);
+      const int16_t tx = ix + static_cast<int16_t>(i % 2) * (tw + gap);
+      const int16_t ty = iy + static_cast<int16_t>(i / 2) * (th + gap);
+      gfx.fillRect(tx + 3, ty + 3, tw, th, kColorBlack);
+      gfx.fillRect(tx, ty, tw, th, kColorWhite);
+      gfx.drawRect(tx, ty, tw, th, kColorBlack);
+      if (i == 0) {
+        gfx.fillRect(tx, ty, tw, 6, kColorBlack);
+      }
+      drawLauncherIcon(gfx, tx + (tw - isz) / 2, ty + topPad, isz, item.icon, item.title[0]);
+      drawTruncatedCentered(gfx, tx + tw / 2, ty + topPad + isz + 14, tw - 14, item.title, titleSz);
+    }
+  }
+}
+
+void drawOptionPicker(BoardHal& board) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+  const size_t total = pickerOptionCount(g_picker_kind);
+  const size_t activeIdx = pickerCurrentIndex(g_picker_kind);
+  const bool hasPreview = pickerHasPreview(g_picker_kind);
+  if (g_selected_idx >= total) {
+    g_selected_idx = 0;
+  }
+
+  const size_t pageCount = (total + kPickerPerPage - 1) / kPickerPerPage;
+  const size_t curPage   = g_selected_idx / kPickerPerPage;
+  const size_t pageStart = curPage * kPickerPerPage;
+  const size_t pageEnd   = (pageStart + kPickerPerPage < total) ? (pageStart + kPickerPerPage) : total;
+
+  clearHitBoxes();
+  board.clearBuffer();
+
+  char title[40];
+  if (pageCount > 1) {
+    std::snprintf(title, sizeof(title), "%s (%u/%u)", pickerTitle(g_picker_kind),
+                  static_cast<unsigned>(curPage + 1), static_cast<unsigned>(pageCount));
+  } else {
+    std::snprintf(title, sizeof(title), "%s", pickerTitle(g_picker_kind));
+  }
+  drawHeader(board, title);
+
+  int16_t y = 70;
+  const int16_t step = uiRowStep();
+  char label[40];
+  for (size_t i = pageStart; i < pageEnd; ++i) {
+    pickerOptionLabel(g_picker_kind, i, label, sizeof(label));
+    drawRow(board, y, label, (i == activeIdx) ? "*" : "", g_selected_idx == i, i);
+    y += step;
+  }
+
+  const int16_t barY = static_cast<int16_t>(board.screenHeight()) - 132;
+  const int16_t btnH = 44;
+
+  if (hasPreview) {
+    const int16_t previewY = y + 8;
+    const int16_t previewH = barY - previewY - 14;
+    if (previewH >= 120) {
+      drawPickerPreviewBox(board, g_picker_kind, g_selected_idx, previewY, previewH);
+    }
+  }
+
+  gfx.setTextSize(2);
+  auto drawBtn = [&](int16_t bx, int16_t bw, const char* txt, int hitId, bool primary) {
+    if (primary) {
+      gfx.fillRect(bx, barY, bw, btnH, kColorBlack);
+      gfx.setTextColor(kColorWhite);
+    } else {
+      gfx.fillRect(bx, barY, bw, btnH, kColorWhite);
+      gfx.drawRect(bx, barY, bw, btnH, kColorBlack);
+      gfx.setTextColor(kColorBlack);
+    }
+    int16_t x1 = 0, y1 = 0;
+    uint16_t tw = 0, th = 0;
+    gfx.getTextBounds(txt, 0, 0, &x1, &y1, &tw, &th);
+    gfx.setCursor(bx + (bw - static_cast<int16_t>(tw)) / 2, barY + 14);
+    gfx.print(txt);
+    gfx.setTextColor(kColorBlack);
+    registerRectHitBox(bx, barY, bw, btnH, hitId);
+  };
+
+  if (hasPreview) {
+    const int16_t bw = (w - 32 - 12) / 2;
+    drawBtn(16, bw, "Cancel", kHitPickerCancel, false);
+    drawBtn(16 + bw + 12, bw, "Save", kHitPickerSave, true);
+    drawFooter(board, "Tap option to preview", "Tap Save / OK to apply");
+  } else if (pageCount > 1) {
+    const int16_t bw = (w - 32 - 20) / 3;
+    drawBtn(16, bw, "< Prev", kHitPickerPrev, false);
+    drawBtn(16 + bw + 10, bw, "Cancel", kHitPickerCancel, false);
+    drawBtn(16 + (bw + 10) * 2, bw, "Next >", kHitPickerNext, false);
+    drawFooter(board, "Tap option to apply", "Swipe L/R: page  Hold UP: back");
+  } else {
+    drawBtn(16, w - 32, "Cancel", kHitPickerCancel, false);
+    drawFooter(board, "Tap / OK: apply", "Swipe right / Hold UP: cancel");
+  }
+}
+
 void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
   switch (g_screen) {
-    case OsScreen::Settings:          drawSettings(board);          break;
-    case OsScreen::ClockSettings:     drawClockSettings(board);     break;
-    case OsScreen::WallpaperSettings: drawWallpaperSettings(board); break;
+    case OsScreen::Settings:           drawSettings(board);           break;
+    case OsScreen::DisplaySettings:    drawDisplaySettings(board);    break;
+    case OsScreen::SleepPowerSettings: drawSleepPowerSettings(board); break;
+    case OsScreen::ClockSettings:      drawClockSettings(board);      break;
+    case OsScreen::WallpaperSettings:  drawWallpaperSettings(board);  break;
+    case OsScreen::OptionPicker:       drawOptionPicker(board);       break;
     case OsScreen::WallpaperPreview:
       clearHitBoxes();
       drawSleepWallpaper(board, g_settings.sleep_wallpaper,
                          nullptr, g_settings.sleep_wallpaper_file,
                          g_notice, sizeof(g_notice));
       break;
-    case OsScreen::DeviceInfo:        drawDeviceInfo(board);        break;
+    case OsScreen::DeviceInfo:         drawDeviceInfo(board);         break;
     case OsScreen::Launcher:
-    default:                          drawLauncher(board);          break;
+    default:                           drawLauncher(board);           break;
   }
   board.refresh(forceFull);
 }
@@ -936,18 +1293,9 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
     } else if (ev == LogicalEvent::Confirm) {
       if (g_selected_idx < g_registry.count()) {
         launchAppAndReturn(board, g_registry.at(g_selected_idx), PB_WAKE_LAUNCH);
-      } else if (g_selected_idx == g_registry.count()) {
-        ConnectMode::run(board, g_settings, g_registry);
-        g_screen = OsScreen::Launcher;
-        g_selected_idx = 0;
-        g_last_act_ms = millis();
-        renderCurrentScreen(board, true);
-      } else if (g_selected_idx == g_registry.count() + 1) {
+      } else {
         g_screen = OsScreen::Settings;
         g_selected_idx = 0;
-        renderCurrentScreen(board, true);
-      } else {
-        g_screen = OsScreen::DeviceInfo;
         renderCurrentScreen(board, true);
       }
     }
@@ -963,45 +1311,114 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
       renderCurrentScreen(board);
     } else if (ev == LogicalEvent::Back) {
       g_screen = OsScreen::Launcher;
-      g_selected_idx = g_registry.count() + 1;
+      g_selected_idx = g_registry.count();
       renderCurrentScreen(board, true);
     } else if (ev == LogicalEvent::Confirm) {
       bool forceFull = false;
       switch (g_selected_idx) {
         case 0:
-          g_settings.font_size_preset = SettingsStore::nextFontSizePreset(g_settings.font_size_preset);
-          SettingsStore::save(g_settings);
-          AppRuntime::syncSettings(g_settings);
-          forceFull = true;
-          break;
-        case 1:
-          g_settings.launcher_mode = SettingsStore::nextLauncherMode(g_settings.launcher_mode);
-          SettingsStore::save(g_settings);
-          break;
-        case 2:
-          g_settings.sleep_timeout_sec = SettingsStore::nextTimeoutPreset(g_settings.sleep_timeout_sec);
-          SettingsStore::save(g_settings);
-          break;
-        case 3:
-          g_wallpaper_count = listCustomWallpapers(board, g_wallpapers, kMaxWallpapers);
-          g_screen = OsScreen::WallpaperSettings;
+          g_screen = OsScreen::DisplaySettings;
           g_selected_idx = 0;
           forceFull = true;
           break;
-        case 4:
+        case 1:
+          g_screen = OsScreen::SleepPowerSettings;
+          g_selected_idx = 0;
+          forceFull = true;
+          break;
+        case 2:
           g_screen = OsScreen::ClockSettings;
           g_selected_idx = 0;
           forceFull = true;
           break;
-        case 5:
+        case 3:
+          ConnectMode::run(board, g_settings, g_registry);
+          g_screen = OsScreen::Settings;
+          g_selected_idx = 3;
+          g_last_act_ms = millis();
+          forceFull = true;
+          break;
+        case 4:
           if (!board.isSdMounted()) {
             board.mountSd();
           }
           g_registry.scan(board);
           break;
+        case 5:
+          g_screen = OsScreen::DeviceInfo;
+          forceFull = true;
+          break;
         case 6:
           g_screen = OsScreen::Launcher;
-          g_selected_idx = g_registry.count() + 1;
+          g_selected_idx = g_registry.count();
+          forceFull = true;
+          break;
+      }
+      renderCurrentScreen(board, forceFull);
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::DisplaySettings) {
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (kDisplayItemCount - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % kDisplayItemCount;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::Settings;
+      g_selected_idx = 0;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      bool forceFull = false;
+      switch (g_selected_idx) {
+        case 0:
+          openOptionPicker(PickerKind::LauncherMode, OsScreen::DisplaySettings, 0);
+          forceFull = true;
+          break;
+        case 1:
+          openOptionPicker(PickerKind::FontSize, OsScreen::DisplaySettings, 1);
+          forceFull = true;
+          break;
+        case 2:
+          g_screen = OsScreen::Settings;
+          g_selected_idx = 0;
+          forceFull = true;
+          break;
+      }
+      renderCurrentScreen(board, forceFull);
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::SleepPowerSettings) {
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (kSleepPowerItemCount - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % kSleepPowerItemCount;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::Settings;
+      g_selected_idx = 1;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      bool forceFull = false;
+      switch (g_selected_idx) {
+        case 0:
+          openOptionPicker(PickerKind::Timeout, OsScreen::SleepPowerSettings, 0);
+          forceFull = true;
+          break;
+        case 1:
+          g_wallpaper_count = listCustomWallpapers(board, g_wallpapers, kMaxWallpapers);
+          g_screen = OsScreen::WallpaperSettings;
+          g_selected_idx = 0;
+          forceFull = true;
+          break;
+        case 2:
+          g_screen = OsScreen::Settings;
+          g_selected_idx = 1;
           forceFull = true;
           break;
       }
@@ -1019,18 +1436,18 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
       renderCurrentScreen(board);
     } else if (ev == LogicalEvent::Back) {
       g_screen = OsScreen::Settings;
-      g_selected_idx = 4;
+      g_selected_idx = 2;
       renderCurrentScreen(board, true);
     } else if (ev == LogicalEvent::Confirm) {
       bool forceFull = false;
       switch (g_selected_idx) {
         case 0:
-          g_settings.tz_offset_min = SettingsStore::nextTimezonePreset(g_settings.tz_offset_min);
-          SettingsStore::save(g_settings);
+          openOptionPicker(PickerKind::Timezone, OsScreen::ClockSettings, 0);
+          forceFull = true;
           break;
         case 1:
-          g_settings.use_24h_clock = !g_settings.use_24h_clock;
-          SettingsStore::save(g_settings);
+          openOptionPicker(PickerKind::ClockFormat, OsScreen::ClockSettings, 1);
+          forceFull = true;
           break;
         case 2:
           syncClockFromWifi(board);
@@ -1050,7 +1467,7 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           break;
         case 7:
           g_screen = OsScreen::Settings;
-          g_selected_idx = 4;
+          g_selected_idx = 2;
           forceFull = true;
           break;
       }
@@ -1069,14 +1486,13 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
       g_selected_idx = (g_selected_idx + 1) % total;
       renderCurrentScreen(board);
     } else if (ev == LogicalEvent::Back) {
-      g_screen = OsScreen::Settings;
-      g_selected_idx = 3;
+      g_screen = OsScreen::SleepPowerSettings;
+      g_selected_idx = 1;
       renderCurrentScreen(board, true);
     } else if (ev == LogicalEvent::Confirm) {
       if (g_selected_idx == 0) {
-        g_settings.sleep_wallpaper = SettingsStore::nextWallpaperStyle(g_settings.sleep_wallpaper);
-        SettingsStore::save(g_settings);
-        renderCurrentScreen(board, false);
+        openOptionPicker(PickerKind::WallpaperStyle, OsScreen::WallpaperSettings, 0);
+        renderCurrentScreen(board, true);
       } else if (g_selected_idx == 1) {
         g_screen = OsScreen::WallpaperPreview;
         renderCurrentScreen(board, true);
@@ -1089,8 +1505,8 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
         SettingsStore::save(g_settings);
         renderCurrentScreen(board, false);
       } else {
-        g_screen = OsScreen::Settings;
-        g_selected_idx = 3;
+        g_screen = OsScreen::SleepPowerSettings;
+        g_selected_idx = 1;
         renderCurrentScreen(board, true);
       }
     }
@@ -1104,16 +1520,52 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
     return;
   }
 
+  if (g_screen == OsScreen::OptionPicker) {
+    const size_t total = pickerOptionCount(g_picker_kind);
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (total - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % total;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = g_picker_return_screen;
+      g_selected_idx = g_picker_return_idx;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      applyPickerSelection(g_picker_kind, g_selected_idx);
+      g_screen = g_picker_return_screen;
+      g_selected_idx = g_picker_return_idx;
+      renderCurrentScreen(board, true);
+    }
+    return;
+  }
+
   if (g_screen == OsScreen::DeviceInfo) {
     if (ev == LogicalEvent::Confirm || ev == LogicalEvent::Back) {
-      g_screen = OsScreen::Launcher;
-      g_selected_idx = g_registry.count() + 2;
+      g_screen = OsScreen::Settings;
+      g_selected_idx = 5;
       renderCurrentScreen(board, true);
     }
   }
 }
 
 void handleTouch(BoardHal& board, const TouchEvent& tev) {
+  if (g_screen == OsScreen::OptionPicker &&
+      (tev.gesture == TouchGesture::SwipeLeft || tev.gesture == TouchGesture::SwipeRight)) {
+    const size_t total = pickerOptionCount(g_picker_kind);
+    const size_t pageCount = (total + kPickerPerPage - 1) / kPickerPerPage;
+    if (pageCount > 1) {
+      const size_t curPage = g_selected_idx / kPickerPerPage;
+      const size_t nextPage = (tev.gesture == TouchGesture::SwipeLeft)
+                                  ? ((curPage + 1) % pageCount)
+                                  : ((curPage == 0) ? (pageCount - 1) : (curPage - 1));
+      g_selected_idx = nextPage * kPickerPerPage;
+      renderCurrentScreen(board, false);
+      return;
+    }
+  }
+
   if (g_screen == OsScreen::Launcher &&
       g_settings.launcher_mode != LauncherViewMode::List &&
       (tev.gesture == TouchGesture::SwipeLeft || tev.gesture == TouchGesture::SwipeRight)) {
@@ -1144,15 +1596,33 @@ void handleTouch(BoardHal& board, const TouchEvent& tev) {
       return;
     }
     const int hitIdx = findHitBox(tev.x, tev.y);
-    if (hitIdx == kHitToggleLauncher) {
-      g_settings.launcher_mode = SettingsStore::nextLauncherMode(g_settings.launcher_mode);
-      SettingsStore::save(g_settings);
-      renderCurrentScreen(board, true);
+    if (hitIdx == kHitPickerCancel) {
+      handleEvent(board, LogicalEvent::Back);
+      return;
+    }
+    if (hitIdx == kHitPickerSave) {
+      handleEvent(board, LogicalEvent::Confirm);
+      return;
+    }
+    if (hitIdx == kHitPickerPrev || hitIdx == kHitPickerNext) {
+      const size_t total = pickerOptionCount(g_picker_kind);
+      const size_t pageCount = (total + kPickerPerPage - 1) / kPickerPerPage;
+      const size_t curPage = g_selected_idx / kPickerPerPage;
+      const size_t nextPage = (hitIdx == kHitPickerNext)
+                                  ? ((curPage + 1) % pageCount)
+                                  : ((curPage == 0) ? (pageCount - 1) : (curPage - 1));
+      g_selected_idx = nextPage * kPickerPerPage;
+      renderCurrentScreen(board, false);
       return;
     }
     if (hitIdx >= 0) {
       g_selected_idx = static_cast<size_t>(hitIdx);
-      handleEvent(board, LogicalEvent::Confirm);
+      if (g_screen == OsScreen::OptionPicker && pickerHasPreview(g_picker_kind)) {
+        // Preview the selected option without saving until the user taps Save / OK.
+        renderCurrentScreen(board, false);
+      } else {
+        handleEvent(board, LogicalEvent::Confirm);
+      }
     }
   }
 }
