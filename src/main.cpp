@@ -8,6 +8,7 @@
 
 #include "board_hal.h"
 #include "host_api.h"
+#include "os/AppInstaller.h"
 #include "os/AppRegistry.h"
 #include "os/AppRuntime.h"
 #include "os/ConnectMode.h"
@@ -34,6 +35,8 @@ enum class OsScreen : uint8_t {
   WifiSettings,
   WifiScan,
   WifiSaved,
+  AppSettings,
+  AppDetail,
   WallpaperSettings,
   WallpaperPreview,
   OptionPicker,
@@ -90,6 +93,7 @@ PickerKind     g_picker_kind   = PickerKind::LauncherMode;
 OsScreen       g_picker_return_screen = OsScreen::Settings;
 size_t         g_picker_return_idx    = 0;
 uint8_t        g_profile_detail_id    = 0;
+size_t         g_app_detail_idx       = 0;
 
 void clearHitBoxes() {
   g_hit_box_count = 0;
@@ -140,9 +144,7 @@ int16_t uiRowHeight() {
   }
 }
 
-int16_t uiRowStep() {
-  return uiRowHeight() + 10;
-}
+constexpr int16_t kRowGap = 10;
 
 int16_t uiLineStep() {
   switch (uiTextSize()) {
@@ -213,13 +215,85 @@ void drawFooter(BoardHal& board, const char* line1, const char* line2) {
   }
 }
 
-void drawRow(BoardHal& board, int16_t y, const char* left, const char* right, bool selected,
-             size_t hitIdx = SIZE_MAX) {
+int16_t drawRow(BoardHal& board, int16_t y, const char* left, const char* right, bool selected,
+                size_t hitIdx = SIZE_MAX, int16_t rightReserve = 0) {
   Adafruit_GFX& gfx = board.gfx();
   const int16_t w = static_cast<int16_t>(board.screenWidth());
   const uint8_t sz = uiTextSize();
-  const int16_t rowH = uiRowHeight();
-  const int16_t textY = y + (rowH - static_cast<int16_t>(sz * 8)) / 2;
+  const int16_t baseH = uiRowHeight();
+  const int16_t charW = static_cast<int16_t>(sz * 6);
+  const int16_t lineH = static_cast<int16_t>(sz * 8);
+  const int16_t lineGap = (sz == 1) ? 4 : 6;
+
+  gfx.setTextWrap(false);
+  gfx.setTextSize(sz);
+
+  int16_t rightW = 0;
+  if (right != nullptr && right[0] != '\0') {
+    int16_t x1 = 0, y1 = 0;
+    uint16_t tw = 0, th = 0;
+    gfx.getTextBounds(right, 0, 0, &x1, &y1, &tw, &th);
+    rightW = static_cast<int16_t>(tw);
+  }
+
+  int16_t rightLimit = w - 28;
+  if (rightW > 0) {
+    rightLimit = w - rightW - 38;
+  }
+  if (rightReserve > 0) {
+    const int16_t reserveLimit = w - 16 - rightReserve - 10;
+    if (reserveLimit < rightLimit) rightLimit = reserveLimit;
+  }
+
+  const int16_t availW = rightLimit - 32;
+  const size_t maxChars = (availW > charW * 4) ? static_cast<size_t>(availW / charW) : 4;
+
+  constexpr size_t kMaxLines = 3;
+  char lines[kMaxLines][64] = {};
+  size_t lineCount = 0;
+  const char* p = (left != nullptr) ? left : "";
+  while (*p != '\0' && lineCount < kMaxLines) {
+    while (*p == ' ' && lineCount > 0) ++p;
+    if (*p == '\0') break;
+    const size_t rem = std::strlen(p);
+    size_t take = rem;
+    if (take > maxChars) {
+      take = maxChars;
+      size_t brk = take;
+      while (brk > 0 && p[brk] != ' ' && p[brk - 1] != '-' && p[brk - 1] != '_' &&
+             p[brk - 1] != '/') {
+        --brk;
+      }
+      if (brk > 0) take = brk;
+    }
+    if (take >= sizeof(lines[0])) take = sizeof(lines[0]) - 1;
+    std::memcpy(lines[lineCount], p, take);
+    lines[lineCount][take] = '\0';
+    while (take > 0 && lines[lineCount][take - 1] == ' ') {
+      lines[lineCount][--take] = '\0';
+    }
+    p += take;
+    while (*p == ' ') ++p;
+    ++lineCount;
+  }
+  if (lineCount == 0) {
+    lines[0][0] = '\0';
+    lineCount = 1;
+  } else if (*p != '\0') {
+    size_t len = std::strlen(lines[lineCount - 1]);
+    if (maxChars >= 2) {
+      if (len > maxChars - 2) len = maxChars - 2;
+      lines[lineCount - 1][len]     = '.';
+      lines[lineCount - 1][len + 1] = '.';
+      lines[lineCount - 1][len + 2] = '\0';
+    }
+  }
+
+  const int16_t textBlockH = static_cast<int16_t>(lineCount * lineH + (lineCount - 1) * lineGap);
+  const int16_t padY = (sz == 1) ? 8 : 10;
+  const int16_t rowH = (lineCount <= 1 || (textBlockH + padY * 2) <= baseH)
+                           ? baseH
+                           : static_cast<int16_t>(textBlockH + padY * 2);
 
   if (hitIdx != SIZE_MAX) {
     registerHitBox(y, rowH, hitIdx);
@@ -235,20 +309,18 @@ void drawRow(BoardHal& board, int16_t y, const char* left, const char* right, bo
     gfx.drawRect(16, y, w - 32, rowH, kColorBlack);
   }
 
-  gfx.setTextSize(sz);
-  gfx.setCursor(32, textY);
-  if (selected) {
-    gfx.print("> ");
+  int16_t ly = y + (rowH - textBlockH) / 2;
+  for (size_t li = 0; li < lineCount; ++li) {
+    gfx.setCursor(32, ly);
+    gfx.print(lines[li]);
+    ly += lineH + lineGap;
   }
-  gfx.print(left);
 
-  if (right != nullptr && right[0] != '\0') {
-    int16_t x1 = 0, y1 = 0;
-    uint16_t tw = 0, th = 0;
-    gfx.getTextBounds(right, 0, 0, &x1, &y1, &tw, &th);
-    gfx.setCursor(w - static_cast<int16_t>(tw) - 28, textY);
+  if (rightW > 0) {
+    gfx.setCursor(w - rightW - 28, y + (rowH - lineH) / 2);
     gfx.print(right);
   }
+  return rowH;
 }
 
 // --- Launcher Screen (List / Card / Thumbnail Grid) ---
@@ -286,7 +358,7 @@ LauncherItem getLauncherItem(size_t idx) {
     return LauncherItem{
         app.name,
         app.compatible ? "App" : app.incompat_msg,
-        app.compatible ? app.version : "!",
+        app.compatible ? "" : "!",
         ic,
     };
   }
@@ -435,7 +507,6 @@ void drawLauncher(BoardHal& board) {
 
   if (g_settings.launcher_mode == LauncherViewMode::List) {
     const uint8_t sz = uiTextSize();
-    const int16_t rowStep = uiRowStep();
     const int16_t lineStep = uiLineStep();
 
     gfx.setTextSize(sz);
@@ -454,9 +525,8 @@ void drawLauncher(BoardHal& board) {
     } else {
       for (size_t i = 0; i < g_registry.count(); ++i) {
         const AppEntry& app = g_registry.at(i);
-        const char* badge = app.compatible ? app.version : app.incompat_msg;
-        drawRow(board, y, app.name, badge, g_selected_idx == i, i);
-        y += rowStep;
+        const char* badge = app.compatible ? "" : app.incompat_msg;
+        y += drawRow(board, y, app.name, badge, g_selected_idx == i, i) + kRowGap;
       }
       y += 8;
     }
@@ -519,21 +589,18 @@ void drawLauncher(BoardHal& board) {
       drawLauncherIcon(gfx, cardX + 18, y + 15, 56, item.icon, item.title[0]);
 
       const int16_t tx = cardX + 88;
+      const int16_t ty = y + (cardH - 16) / 2;
       gfx.setTextColor(kColorBlack);
       gfx.setTextSize(2);
-      gfx.setCursor(tx, y + 20);
+      gfx.setCursor(tx, ty);
       gfx.print(item.title);
-
-      gfx.setTextSize(2);
-      gfx.setCursor(tx, y + 48);
-      gfx.print(item.subtitle);
 
       if (item.badge != nullptr && item.badge[0] != '\0') {
         int16_t x1 = 0, y1 = 0;
         uint16_t tw = 0, th = 0;
         gfx.setTextSize(2);
         gfx.getTextBounds(item.badge, 0, 0, &x1, &y1, &tw, &th);
-        gfx.setCursor(cardX + cardW - static_cast<int16_t>(tw) - 14, y + 20);
+        gfx.setCursor(cardX + cardW - static_cast<int16_t>(tw) - 14, ty);
         gfx.print(item.badge);
       }
 
@@ -567,14 +634,14 @@ void drawLauncher(BoardHal& board) {
         gfx.drawRect(tx, ty, tileW, tileH, kColorBlack);
       }
 
-      const int16_t iconSz = 76;
-      drawLauncherIcon(gfx, tx + (tileW - iconSz) / 2, ty + 22, iconSz,
+      const int16_t iconSz = 80;
+      const int16_t topPad = (tileH - (iconSz + 18 + 16)) / 2;
+      drawLauncherIcon(gfx, tx + (tileW - iconSz) / 2, ty + topPad, iconSz,
                        item.icon, item.title[0]);
 
       gfx.setTextColor(kColorBlack);
-      drawTruncatedCentered(gfx, tx + tileW / 2, ty + 114, tileW - 16, item.title, 2);
-      drawTruncatedCentered(gfx, tx + tileW / 2, ty + 144, tileW - 16,
-                            (item.badge && item.badge[0] != '>') ? item.badge : item.subtitle, 1);
+      drawTruncatedCentered(gfx, tx + tileW / 2, ty + topPad + iconSz + 18, tileW - 16,
+                            item.title, 2);
 
       registerRectHitBox(tx, ty, tileW, tileH, static_cast<int>(i));
     }
@@ -587,7 +654,7 @@ void drawLauncher(BoardHal& board) {
 
 // --- Settings Screen (Grouped) ---
 
-constexpr size_t kSettingsItemCount      = 8;
+constexpr size_t kSettingsItemCount      = 9;
 constexpr size_t kDisplayItemCount       = 3;
 constexpr size_t kSleepPowerItemCount    = 3;
 
@@ -597,31 +664,17 @@ void drawSettings(BoardHal& board) {
   drawHeader(board, "Settings");
 
   int16_t y = 76;
-  const int16_t step = uiRowStep();
 
-  drawRow(board, y, "Display & UI", ">", g_selected_idx == 0, 0);
-  y += step;
-
-  drawRow(board, y, "Sleep & Power", ">", g_selected_idx == 1, 1);
-  y += step;
-
-  drawRow(board, y, "Date & Time", ">", g_selected_idx == 2, 2);
-  y += step;
-
-  drawRow(board, y, "Profiles", ">", g_selected_idx == 3, 3);
-  y += step;
-
-  drawRow(board, y, "Wi-Fi", ">", g_selected_idx == 4, 4);
-  y += step;
-
-  drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
-          g_selected_idx == 5, 5);
-  y += step;
-
-  drawRow(board, y, "Device Info", ">", g_selected_idx == 6, 6);
-  y += step;
-
-  drawRow(board, y, "Back", "<", g_selected_idx == 7, 7);
+  y += drawRow(board, y, "Display & UI", ">", g_selected_idx == 0, 0) + kRowGap;
+  y += drawRow(board, y, "Sleep & Power", ">", g_selected_idx == 1, 1) + kRowGap;
+  y += drawRow(board, y, "Date & Time", ">", g_selected_idx == 2, 2) + kRowGap;
+  y += drawRow(board, y, "Profiles", ">", g_selected_idx == 3, 3) + kRowGap;
+  y += drawRow(board, y, "Wi-Fi", ">", g_selected_idx == 4, 4) + kRowGap;
+  y += drawRow(board, y, "Apps", ">", g_selected_idx == 5, 5) + kRowGap;
+  y += drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
+               g_selected_idx == 6, 6) + kRowGap;
+  y += drawRow(board, y, "Device Info", ">", g_selected_idx == 7, 7) + kRowGap;
+  drawRow(board, y, "Back", "<", g_selected_idx == 8, 8);
 
   drawFooter(board, "Tap / OK: open", "Swipe right / Hold UP: back");
 }
@@ -632,16 +685,11 @@ void drawDisplaySettings(BoardHal& board) {
   drawHeader(board, "Display & UI");
 
   int16_t y = 84;
-  const int16_t step = uiRowStep();
 
-  drawRow(board, y, "Launcher UI", SettingsStore::launcherModeLabel(g_settings.launcher_mode),
-          g_selected_idx == 0, 0);
-  y += step;
-
-  drawRow(board, y, "Font Size", SettingsStore::fontSizeLabel(g_settings.font_size_preset),
-          g_selected_idx == 1, 1);
-  y += step;
-
+  y += drawRow(board, y, "Launcher UI", SettingsStore::launcherModeLabel(g_settings.launcher_mode),
+               g_selected_idx == 0, 0) + kRowGap;
+  y += drawRow(board, y, "Font Size", SettingsStore::fontSizeLabel(g_settings.font_size_preset),
+               g_selected_idx == 1, 1) + kRowGap;
   drawRow(board, y, "Back", "<", g_selected_idx == 2, 2);
 
   drawFooter(board, "Tap / OK: change", "Swipe right / Hold UP: back");
@@ -653,7 +701,6 @@ void drawSleepPowerSettings(BoardHal& board) {
   drawHeader(board, "Sleep & Power");
 
   int16_t y = 84;
-  const int16_t step = uiRowStep();
   char val[32];
 
   if (g_settings.sleep_timeout_sec == 0) {
@@ -662,13 +709,9 @@ void drawSleepPowerSettings(BoardHal& board) {
     std::snprintf(val, sizeof(val), "%u min",
                   static_cast<unsigned>(g_settings.sleep_timeout_sec / 60));
   }
-  drawRow(board, y, "Timeout", val, g_selected_idx == 0, 0);
-  y += step;
-
-  drawRow(board, y, "Wallpaper", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
-          g_selected_idx == 1, 1);
-  y += step;
-
+  y += drawRow(board, y, "Timeout", val, g_selected_idx == 0, 0) + kRowGap;
+  y += drawRow(board, y, "Wallpaper", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
+               g_selected_idx == 1, 1) + kRowGap;
   drawRow(board, y, "Back", "<", g_selected_idx == 2, 2);
 
   drawFooter(board, "Tap / OK: change", "Swipe right / Hold UP: back");
@@ -705,23 +748,15 @@ void drawClockSettings(BoardHal& board) {
   }
   y += 74;
 
-  const int16_t step = uiRowStep();
-  drawRow(board, y, "Timezone", tzBuf, g_selected_idx == 0, 0);
-  y += step;
-  drawRow(board, y, "Clock Format", g_settings.use_24h_clock ? "24-hour" : "12-hour",
-          g_selected_idx == 1, 1);
-  y += step;
-  drawRow(board, y, "Sync NTP (Wi-Fi)", g_settings.wifi_ssid[0] ? "Sync" : "No Wi-Fi",
-          g_selected_idx == 2, 2);
-  y += step;
-  drawRow(board, y, "Adjust +1 Hour", "+1h", g_selected_idx == 3, 3);
-  y += step;
-  drawRow(board, y, "Adjust -1 Hour", "-1h", g_selected_idx == 4, 4);
-  y += step;
-  drawRow(board, y, "Adjust +1 Min", "+1m", g_selected_idx == 5, 5);
-  y += step;
-  drawRow(board, y, "Adjust -1 Min", "-1m", g_selected_idx == 6, 6);
-  y += step;
+  y += drawRow(board, y, "Timezone", tzBuf, g_selected_idx == 0, 0) + kRowGap;
+  y += drawRow(board, y, "Clock Format", g_settings.use_24h_clock ? "24-hour" : "12-hour",
+               g_selected_idx == 1, 1) + kRowGap;
+  y += drawRow(board, y, "Sync NTP (Wi-Fi)", g_settings.wifi_ssid[0] ? "Sync" : "No Wi-Fi",
+               g_selected_idx == 2, 2) + kRowGap;
+  y += drawRow(board, y, "Adjust +1 Hour", "+1h", g_selected_idx == 3, 3) + kRowGap;
+  y += drawRow(board, y, "Adjust -1 Hour", "-1h", g_selected_idx == 4, 4) + kRowGap;
+  y += drawRow(board, y, "Adjust +1 Min", "+1m", g_selected_idx == 5, 5) + kRowGap;
+  y += drawRow(board, y, "Adjust -1 Min", "-1m", g_selected_idx == 6, 6) + kRowGap;
   drawRow(board, y, "Back", "<", g_selected_idx == 7, 7);
 
   drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
@@ -770,15 +805,11 @@ void drawWallpaperSettings(BoardHal& board) {
   drawHeader(board, "Sleep Wallpaper");
 
   int16_t y = 76;
-  const int16_t step = uiRowStep();
   const int16_t lineStep = uiLineStep();
 
-  drawRow(board, y, "Style", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
-          g_selected_idx == 0, 0);
-  y += step;
-
-  drawRow(board, y, "Preview", "View", g_selected_idx == 1, 1);
-  y += step + 6;
+  y += drawRow(board, y, "Style", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
+               g_selected_idx == 0, 0) + kRowGap;
+  y += drawRow(board, y, "Preview", "View", g_selected_idx == 1, 1) + kRowGap + 6;
 
   gfx.setTextSize(uiTextSize());
   gfx.setCursor(16, y);
@@ -797,9 +828,8 @@ void drawWallpaperSettings(BoardHal& board) {
       const bool isActive =
           (g_settings.sleep_wallpaper == SleepWallpaperStyle::Custom) &&
           (std::strcmp(g_settings.sleep_wallpaper_file, g_wallpapers[i].name) == 0);
-      drawRow(board, y, g_wallpapers[i].name, isActive ? "*" : "",
-              g_selected_idx == idx, idx);
-      y += step;
+      y += drawRow(board, y, g_wallpapers[i].name, isActive ? "*" : "",
+                   g_selected_idx == idx, idx) + kRowGap;
     }
     y += 4;
   }
@@ -1056,7 +1086,7 @@ void drawPickerPreviewBox(BoardHal& board, PickerKind kind, size_t previewIdx, i
     gfx.fillRect(ix, iy, 8, rowH, kColorBlack);
     gfx.setTextSize(sz);
     gfx.setCursor(ix + 18, textY);
-    gfx.print("> E-Reader");
+    gfx.print("E-Reader");
 
     const int16_t lineY = iy + rowH + 18;
     gfx.setCursor(ix, lineY);
@@ -1100,11 +1130,8 @@ void drawPickerPreviewBox(BoardHal& board, PickerKind kind, size_t previewIdx, i
       drawLauncherIcon(gfx, ix + 14, cy + (ch - isz) / 2, isz, item.icon, item.title[0]);
       const int16_t tx = ix + 14 + isz + 14;
       gfx.setTextSize(2);
-      gfx.setCursor(tx, cy + (ch >= 70 ? 16 : 8));
+      gfx.setCursor(tx, cy + (ch - 16) / 2);
       gfx.print(item.title);
-      gfx.setTextSize((ch >= 70) ? 2 : 1);
-      gfx.setCursor(tx, cy + (ch >= 70 ? 44 : 32));
-      gfx.print(item.subtitle);
       cy += ch + 12;
     }
   } else {
@@ -1165,12 +1192,10 @@ void drawOptionPicker(BoardHal& board) {
   drawHeader(board, title);
 
   int16_t y = 70;
-  const int16_t step = uiRowStep();
   char label[40];
   for (size_t i = pageStart; i < pageEnd; ++i) {
     pickerOptionLabel(g_picker_kind, i, label, sizeof(label));
-    drawRow(board, y, label, (i == activeIdx) ? "*" : "", g_selected_idx == i, i);
-    y += step;
+    y += drawRow(board, y, label, (i == activeIdx) ? "*" : "", g_selected_idx == i, i) + kRowGap;
   }
 
   const int16_t barY = static_cast<int16_t>(board.screenHeight()) - 132;
@@ -1253,20 +1278,17 @@ void drawProfileSettings(BoardHal& board) {
   drawHeader(board, "Profiles");
 
   int16_t y = 80;
-  const int16_t step = uiRowStep();
 
   for (size_t i = 0; i < n; ++i) {
     const UserProfile& p = r.slots[ids[i]];
     const bool isActive = (p.id == r.active_id);
-    drawRow(board, y, p.name, isActive ? "Active" : ">", g_selected_idx == i, i);
-    y += step;
+    y += drawRow(board, y, p.name, isActive ? "Active" : ">", g_selected_idx == i, i) + kRowGap;
   }
 
   size_t curIdx = n;
   if (canAdd) {
     y += 8;
-    drawRow(board, y, "+ Add Profile", "", g_selected_idx == curIdx, curIdx);
-    y += step;
+    y += drawRow(board, y, "+ Add Profile", "", g_selected_idx == curIdx, curIdx) + kRowGap;
     ++curIdx;
   }
 
@@ -1292,19 +1314,14 @@ void drawProfileDetail(BoardHal& board) {
   drawHeader(board, p.name);
 
   int16_t y = 84;
-  const int16_t step = uiRowStep();
 
-  drawRow(board, y, isActive ? "Active Profile" : "Switch to Profile",
-          isActive ? "*" : ">", g_selected_idx == 0, 0);
-  y += step;
-
-  drawRow(board, y, "Rename", ">", g_selected_idx == 1, 1);
-  y += step;
+  y += drawRow(board, y, isActive ? "Active Profile" : "Switch to Profile",
+               isActive ? "*" : ">", g_selected_idx == 0, 0) + kRowGap;
+  y += drawRow(board, y, "Rename", ">", g_selected_idx == 1, 1) + kRowGap;
 
   size_t backIdx = 2;
   if (g_profile_detail_id > 0) {
-    drawRow(board, y, "Delete Profile", "!", g_selected_idx == 2, 2);
-    y += step;
+    y += drawRow(board, y, "Delete Profile", "!", g_selected_idx == 2, 2) + kRowGap;
     backIdx = 3;
   }
 
@@ -1347,13 +1364,9 @@ void drawWifiSettings(BoardHal& board) {
   }
   y += 78;
 
-  const int16_t step = uiRowStep();
-  drawRow(board, y, "Scan Networks", ">", g_selected_idx == 0, 0);
-  y += step;
-  drawRow(board, y, "Saved Networks", ">", g_selected_idx == 1, 1);
-  y += step;
-  drawRow(board, y, "Connect Mode (Web UI)", ">", g_selected_idx == 2, 2);
-  y += step;
+  y += drawRow(board, y, "Scan Networks", ">", g_selected_idx == 0, 0) + kRowGap;
+  y += drawRow(board, y, "Saved Networks", ">", g_selected_idx == 1, 1) + kRowGap;
+  y += drawRow(board, y, "Connect Mode (Web UI)", ">", g_selected_idx == 2, 2) + kRowGap;
   drawRow(board, y, "Back", "<", g_selected_idx == 3, 3);
 
   drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
@@ -1372,7 +1385,6 @@ void drawWifiSaved(BoardHal& board) {
   drawHeader(board, "Saved Networks");
 
   int16_t y = 76;
-  const int16_t step = uiRowStep();
 
   if (g_settings.saved_wifi_count == 0) {
     gfx.drawRect(16, y, w - 32, 52, kColorBlack);
@@ -1383,8 +1395,7 @@ void drawWifiSaved(BoardHal& board) {
     y += 66;
   } else {
     for (uint8_t i = 0; i < g_settings.saved_wifi_count; ++i) {
-      drawRow(board, y, g_settings.saved_wifi[i].ssid, "Forget", g_selected_idx == i, i);
-      y += step;
+      y += drawRow(board, y, g_settings.saved_wifi[i].ssid, "Forget", g_selected_idx == i, i) + kRowGap;
     }
     y += 8;
   }
@@ -1480,8 +1491,6 @@ void drawWifiScan(BoardHal& board) {
   drawHeader(board, "Select Wi-Fi");
 
   int16_t y = 72;
-  const int16_t step = uiRowStep();
-  const int16_t rowH = uiRowHeight();
 
   if (g_wifi_count == 0) {
     gfx.drawRect(16, y, w - 32, 52, kColorBlack);
@@ -1492,22 +1501,118 @@ void drawWifiScan(BoardHal& board) {
     y += 66;
   } else {
     for (size_t i = 0; i < g_wifi_count; ++i) {
-      drawRow(board, y, g_wifi_list[i].ssid, "", g_selected_idx == i, i);
-      const int16_t cy = y + rowH / 2;
+      const int16_t rh = drawRow(board, y, g_wifi_list[i].ssid, "", g_selected_idx == i, i, 76);
+      const int16_t cy = y + rh / 2;
       drawWifiSignalBars(gfx, w - 50, cy + 8, g_wifi_list[i].rssi);
       if (!g_wifi_list[i].is_open) {
         drawKeyIcon(gfx, w - 84, cy);
       }
-      y += step;
+      y += rh + kRowGap;
     }
     y += 6;
   }
 
-  drawRow(board, y, "Rescan", ">", g_selected_idx == g_wifi_count, g_wifi_count);
-  y += step;
+  y += drawRow(board, y, "Rescan", ">", g_selected_idx == g_wifi_count, g_wifi_count) + kRowGap;
   drawRow(board, y, "Back", "<", g_selected_idx == g_wifi_count + 1, g_wifi_count + 1);
 
   drawFooter(board, "Tap network to connect", "Swipe right / Hold UP: back");
+}
+
+// --- Apps Settings & Uninstall Screens ---
+
+size_t appSettingsItemCount() {
+  return g_registry.count() + 1;  // installed apps + Back
+}
+
+void formatAppVersion(const char* ver, char* out, size_t len) {
+  if (ver == nullptr || ver[0] == '\0') {
+    std::snprintf(out, len, "v?");
+  } else if (ver[0] == 'v' || ver[0] == 'V') {
+    std::snprintf(out, len, "%s", ver);
+  } else {
+    std::snprintf(out, len, "v%s", ver);
+  }
+}
+
+void drawAppSettings(BoardHal& board) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, "Apps");
+
+  int16_t y = 76;
+  if (g_registry.count() == 0) {
+    gfx.drawRect(16, y, w - 32, 52, kColorBlack);
+    gfx.setTextColor(kColorBlack);
+    gfx.setTextSize(2);
+    gfx.setCursor(28, y + 18);
+    gfx.print(board.isSdMounted() ? "No apps installed." : "No microSD card.");
+    y += 66;
+  } else {
+    char verBuf[24];
+    for (size_t i = 0; i < g_registry.count(); ++i) {
+      const AppEntry& app = g_registry.at(i);
+      formatAppVersion(app.version, verBuf, sizeof(verBuf));
+      y += drawRow(board, y, app.name, app.compatible ? verBuf : "!", g_selected_idx == i, i) + kRowGap;
+    }
+    y += 8;
+  }
+
+  const size_t backIdx = g_registry.count();
+  drawRow(board, y, "Back", "<", g_selected_idx == backIdx, backIdx);
+
+  drawFooter(board, "Tap app for info / remove", "Swipe right / Hold UP: back");
+}
+
+constexpr size_t kAppDetailItemCount = 2;  // Remove App, Back
+
+void drawAppDetail(BoardHal& board) {
+  if (g_app_detail_idx >= g_registry.count()) {
+    g_screen = OsScreen::AppSettings;
+    g_selected_idx = 0;
+    drawAppSettings(board);
+    return;
+  }
+  const AppEntry& app = g_registry.at(g_app_detail_idx);
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, app.name);
+
+  char verBuf[24];
+  formatAppVersion(app.version, verBuf, sizeof(verBuf));
+
+  int16_t y = 72;
+  const int16_t cardH = 112;
+  gfx.drawRect(16, y, w - 32, cardH, kColorBlack);
+  gfx.setTextColor(kColorBlack);
+  gfx.setTextWrap(false);
+  gfx.setTextSize(2);
+
+  char line[80];
+  std::snprintf(line, sizeof(line), "Version: %s", verBuf);
+  gfx.setCursor(28, y + 14);
+  gfx.print(line);
+
+  std::snprintf(line, sizeof(line), "ID: %.32s", app.id);
+  gfx.setCursor(28, y + 46);
+  gfx.print(line);
+
+  std::snprintf(line, sizeof(line), "Status: %s",
+                app.compatible ? "Compatible" : app.incompat_msg);
+  gfx.setCursor(28, y + 78);
+  gfx.print(line);
+
+  y += cardH + 20;
+
+  y += drawRow(board, y, "Remove App", "!", g_selected_idx == 0, 0) + kRowGap;
+  drawRow(board, y, "Back", "<", g_selected_idx == 1, 1);
+
+  drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
 }
 
 void connectAndSaveWifi(BoardHal& board, const char* ssid, const char* pass) {
@@ -1660,6 +1765,8 @@ void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
     case OsScreen::WifiSettings:       drawWifiSettings(board);       break;
     case OsScreen::WifiScan:           drawWifiScan(board);           break;
     case OsScreen::WifiSaved:          drawWifiSaved(board);          break;
+    case OsScreen::AppSettings:        drawAppSettings(board);        break;
+    case OsScreen::AppDetail:          drawAppDetail(board);          break;
     case OsScreen::WallpaperSettings:  drawWallpaperSettings(board);  break;
     case OsScreen::OptionPicker:       drawOptionPicker(board);       break;
     case OsScreen::WallpaperPreview:
@@ -1806,16 +1913,21 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           forceFull = true;
           break;
         case 5:
+          g_screen = OsScreen::AppSettings;
+          g_selected_idx = 0;
+          forceFull = true;
+          break;
+        case 6:
           if (!board.isSdMounted()) {
             board.mountSd();
           }
           g_registry.scan(board);
           break;
-        case 6:
+        case 7:
           g_screen = OsScreen::DeviceInfo;
           forceFull = true;
           break;
-        case 7:
+        case 8:
           g_screen = OsScreen::Launcher;
           g_selected_idx = g_registry.count();
           forceFull = true;
@@ -2221,10 +2333,74 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
     return;
   }
 
+  if (g_screen == OsScreen::AppSettings) {
+    const size_t total = appSettingsItemCount();
+    const size_t backIdx = g_registry.count();
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (total - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % total;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::Settings;
+      g_selected_idx = 5;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      if (g_selected_idx < backIdx) {
+        g_app_detail_idx = g_selected_idx;
+        g_screen = OsScreen::AppDetail;
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      } else {
+        g_screen = OsScreen::Settings;
+        g_selected_idx = 5;
+        renderCurrentScreen(board, true);
+      }
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::AppDetail) {
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (kAppDetailItemCount - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % kAppDetailItemCount;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::AppSettings;
+      g_selected_idx = (g_app_detail_idx < g_registry.count()) ? g_app_detail_idx : 0;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      if (g_selected_idx == 0 && g_app_detail_idx < g_registry.count()) {
+        const AppEntry appCopy = g_registry.at(g_app_detail_idx);
+        if (showConfirmDialog(board, "Remove App?", "Uninstall from Sticky:",
+                              appCopy.name, "Remove")) {
+          char appDir[96];
+          std::snprintf(appDir, sizeof(appDir), "/apps/%s", appCopy.id);
+          bool removed = AppInstaller::removeRecursive(board, appDir);
+          if (!removed && appCopy.elf_path[0] != '\0') {
+            removed = AppInstaller::removeRecursive(board, appCopy.elf_path);
+          }
+          g_registry.scan(board);
+          g_screen = OsScreen::AppSettings;
+          g_selected_idx = 0;
+        }
+        renderCurrentScreen(board, true);
+      } else {
+        g_screen = OsScreen::AppSettings;
+        g_selected_idx = (g_app_detail_idx < g_registry.count()) ? g_app_detail_idx : 0;
+        renderCurrentScreen(board, true);
+      }
+    }
+    return;
+  }
+
   if (g_screen == OsScreen::DeviceInfo) {
     if (ev == LogicalEvent::Confirm || ev == LogicalEvent::Back) {
       g_screen = OsScreen::Settings;
-      g_selected_idx = 6;
+      g_selected_idx = 7;
       renderCurrentScreen(board, true);
     }
   }

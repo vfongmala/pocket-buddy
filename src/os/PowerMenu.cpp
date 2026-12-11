@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <cstdio>
+#include <cstring>
 #include <esp_heap_caps.h>
 
 namespace pocketbuddy {
@@ -69,26 +70,83 @@ void drawFullPowerMenu(BoardHal& board,
   }
   gfx.setTextColor(kColorBlack);
 
-  auto drawItemRow = [&](int16_t ry, const char* left, const char* badge, bool sel) {
-    gfx.drawRect(16, ry, w - 32, kRowH, kColorBlack);
-    if (sel) {
-      gfx.drawRect(18, ry + 2, w - 36, kRowH - 4, kColorBlack);
-      gfx.fillRect(16, ry, 8, kRowH, kColorBlack);
-    }
-    const int16_t ty = ry + (kRowH - 16) / 2;
-    gfx.setTextSize(2);
-    gfx.setCursor(32, ty);
-    if (sel) {
-      gfx.print("> ");
-    }
-    gfx.print(left);
+  auto drawItemRow = [&](int16_t ry, const char* left, const char* badge, bool sel) -> int16_t {
+    const uint8_t sz = 2;
+    const int16_t charW = static_cast<int16_t>(sz * 6);
+    const int16_t lineH = static_cast<int16_t>(sz * 8);
+    const int16_t lineGap = 4;
+
+    int16_t badgeW = 0;
     if (badge != nullptr && badge[0] != '\0') {
       int16_t x1 = 0, y1 = 0;
       uint16_t tw = 0, th = 0;
+      gfx.setTextSize(sz);
       gfx.getTextBounds(badge, 0, 0, &x1, &y1, &tw, &th);
-      gfx.setCursor(w - static_cast<int16_t>(tw) - 28, ty);
+      badgeW = static_cast<int16_t>(tw);
+    }
+
+    const int16_t rightLimit = (badgeW > 0) ? (w - badgeW - 38) : (w - 28);
+    const int16_t availW = rightLimit - 32;
+    const size_t maxChars = (availW > charW * 4) ? static_cast<size_t>(availW / charW) : 4;
+
+    char lines[2][48] = {};
+    size_t lineCount = 0;
+    const char* p = (left != nullptr) ? left : "";
+    while (*p != '\0' && lineCount < 2) {
+      while (*p == ' ' && lineCount > 0) ++p;
+      if (*p == '\0') break;
+      const size_t rem = std::strlen(p);
+      size_t take = rem;
+      if (take > maxChars) {
+        take = maxChars;
+        size_t brk = take;
+        while (brk > 0 && p[brk] != ' ' && p[brk - 1] != '-' && p[brk - 1] != '_') --brk;
+        if (brk > 0) take = brk;
+      }
+      if (take >= sizeof(lines[0])) take = sizeof(lines[0]) - 1;
+      std::memcpy(lines[lineCount], p, take);
+      lines[lineCount][take] = '\0';
+      while (take > 0 && lines[lineCount][take - 1] == ' ') {
+        lines[lineCount][--take] = '\0';
+      }
+      p += take;
+      while (*p == ' ') ++p;
+      ++lineCount;
+    }
+    if (lineCount == 0) {
+      lines[0][0] = '\0';
+      lineCount = 1;
+    } else if (*p != '\0') {
+      // Ellipsize second line if text still remains.
+      size_t len = std::strlen(lines[lineCount - 1]);
+      if (len >= 2) {
+        if (len > maxChars - 2 && maxChars >= 2) len = maxChars - 2;
+        lines[lineCount - 1][len]     = '.';
+        lines[lineCount - 1][len + 1] = '.';
+        lines[lineCount - 1][len + 2] = '\0';
+      }
+    }
+
+    const int16_t blockH = static_cast<int16_t>(lineCount * lineH + (lineCount - 1) * lineGap);
+    const int16_t rowH   = (blockH + 16 > kRowH) ? static_cast<int16_t>(blockH + 16) : kRowH;
+
+    gfx.drawRect(16, ry, w - 32, rowH, kColorBlack);
+    if (sel) {
+      gfx.drawRect(18, ry + 2, w - 36, rowH - 4, kColorBlack);
+      gfx.fillRect(16, ry, 8, rowH, kColorBlack);
+    }
+    gfx.setTextSize(sz);
+    int16_t ly = ry + (rowH - blockH) / 2;
+    for (size_t li = 0; li < lineCount; ++li) {
+      gfx.setCursor(32, ly);
+      gfx.print(lines[li]);
+      ly += lineH + lineGap;
+    }
+    if (badgeW > 0) {
+      gfx.setCursor(w - badgeW - 28, ry + (rowH - lineH) / 2);
       gfx.print(badge);
     }
+    return rowH;
   };
 
   int16_t y = 68;
@@ -103,13 +161,14 @@ void drawFullPowerMenu(BoardHal& board,
     if (!roster.slots[i].used) continue;
     const bool isActive = (roster.slots[i].id == roster.active_id);
     const size_t idx = entryCount;
+    const int16_t rh =
+        drawItemRow(y, roster.slots[i].name, isActive ? "Active" : "Switch", selected == idx);
     entries[entryCount++] = MenuEntry{
-        y, kRowH,
+        y, rh,
         isActive ? PowerAction::Cancel : PowerAction::SwitchProfile,
         roster.slots[i].id,
     };
-    drawItemRow(y, roster.slots[i].name, isActive ? "Active" : "Switch", selected == idx);
-    y += kRowH + kRowGap;
+    y += rh + kRowGap;
   }
 
   y += 12;
@@ -122,9 +181,9 @@ void drawFullPowerMenu(BoardHal& board,
 
   for (size_t i = 0; i < kPowerItemCount; ++i) {
     const size_t idx = entryCount;
-    entries[entryCount++] = MenuEntry{y, kRowH, kPowerActions[i], 0};
-    drawItemRow(y, kPowerLabels[i], kPowerDetails[i], selected == idx);
-    y += kRowH + kRowGap;
+    const int16_t rh = drawItemRow(y, kPowerLabels[i], kPowerDetails[i], selected == idx);
+    entries[entryCount++] = MenuEntry{y, rh, kPowerActions[i], 0};
+    y += rh + kRowGap;
   }
 
   // Footer

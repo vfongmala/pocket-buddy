@@ -639,7 +639,6 @@ void api_ui_draw_row(int16_t y, int16_t row_h, const char* left, const char* rig
   if (g_board == nullptr) return;
   Adafruit_GFX& gfx = g_board->gfx();
   const int16_t w = static_cast<int16_t>(g_board->screenWidth());
-  const int16_t textY = y + (row_h - 16) / 2;
 
   gfx.setTextColor(kColorBlack);
   gfx.drawRect(16, y, w - 32, row_h, kColorBlack);
@@ -648,17 +647,83 @@ void api_ui_draw_row(int16_t y, int16_t row_h, const char* left, const char* rig
     gfx.fillRect(16, y, 8, row_h, kColorBlack);
   }
 
-  gfx.setTextWrap(false);
-  gfx.setTextSize(2);
-  gfx.setCursor(32, textY);
-  if (selected) gfx.print("> ");
-  if (left != nullptr) gfx.print(left);
+  const uint8_t sz = 2;
+  const int16_t charW = 12;
+  const int16_t lineH = 16;
+  const int16_t lineGap = 4;
 
+  gfx.setTextWrap(false);
+  gfx.setTextSize(sz);
+
+  int16_t rightW = 0;
   if (right != nullptr && right[0] != '\0') {
     int16_t x1 = 0, y1 = 0;
     uint16_t tw = 0, th = 0;
     gfx.getTextBounds(right, 0, 0, &x1, &y1, &tw, &th);
-    gfx.setCursor(w - static_cast<int16_t>(tw) - 24, textY);
+    rightW = static_cast<int16_t>(tw);
+  }
+
+  const int16_t rightLimit = (rightW > 0) ? (w - rightW - 34) : (w - 24);
+  const int16_t availW = rightLimit - 32;
+  const size_t maxChars = (availW > charW * 4) ? static_cast<size_t>(availW / charW) : 4;
+
+  // Fit as many wrapped lines as row_h allows (1 line for compact rows, 2+ for taller rows).
+  size_t maxLines = 1;
+  if (row_h >= (lineH * 2 + lineGap + 8)) {
+    maxLines = static_cast<size_t>((row_h - 8 + lineGap) / (lineH + lineGap));
+    if (maxLines > 3) maxLines = 3;
+  }
+
+  char lines[3][64] = {};
+  size_t lineCount = 0;
+  const char* p = (left != nullptr) ? left : "";
+  while (*p != '\0' && lineCount < maxLines) {
+    while (*p == ' ' && lineCount > 0) ++p;
+    if (*p == '\0') break;
+    const size_t rem = std::strlen(p);
+    size_t take = rem;
+    if (take > maxChars) {
+      take = maxChars;
+      size_t brk = take;
+      while (brk > 0 && p[brk] != ' ' && p[brk - 1] != '-' && p[brk - 1] != '_' &&
+             p[brk - 1] != '/') {
+        --brk;
+      }
+      if (brk > 0) take = brk;
+    }
+    if (take >= sizeof(lines[0])) take = sizeof(lines[0]) - 1;
+    std::memcpy(lines[lineCount], p, take);
+    lines[lineCount][take] = '\0';
+    while (take > 0 && lines[lineCount][take - 1] == ' ') {
+      lines[lineCount][--take] = '\0';
+    }
+    p += take;
+    while (*p == ' ') ++p;
+    ++lineCount;
+  }
+  if (lineCount == 0) {
+    lines[0][0] = '\0';
+    lineCount = 1;
+  } else if (*p != '\0') {
+    size_t len = std::strlen(lines[lineCount - 1]);
+    if (maxChars >= 2) {
+      if (len > maxChars - 2) len = maxChars - 2;
+      lines[lineCount - 1][len]     = '.';
+      lines[lineCount - 1][len + 1] = '.';
+      lines[lineCount - 1][len + 2] = '\0';
+    }
+  }
+
+  const int16_t blockH = static_cast<int16_t>(lineCount * lineH + (lineCount - 1) * lineGap);
+  int16_t ly = y + (row_h - blockH) / 2;
+  for (size_t li = 0; li < lineCount; ++li) {
+    gfx.setCursor(32, ly);
+    gfx.print(lines[li]);
+    ly += lineH + lineGap;
+  }
+
+  if (rightW > 0) {
+    gfx.setCursor(w - rightW - 24, y + (row_h - lineH) / 2);
     gfx.print(right);
   }
 }
