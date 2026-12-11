@@ -414,6 +414,23 @@ bool api_mkdir(const char* path) {
   return SD.exists(mapped) ? true : SD.mkdir(mapped);
 }
 
+bool api_file_remove(const char* path) {
+  if (g_board == nullptr || !g_board->isSdMounted() || path == nullptr || path[0] != '/') {
+    return false;
+  }
+  if (std::strstr(path, "..") != nullptr) {
+    return false;
+  }
+  char mapped[160];
+  ProfileStore::mapAppDataPath(g_settings ? g_settings->active_profile_id : 0,
+                               path, mapped, sizeof(mapped));
+  g_board->prepareSdSpi();
+  if (!SD.exists(mapped)) {
+    return false;
+  }
+  return SD.remove(mapped);
+}
+
 void* api_psram_alloc(size_t bytes) {
   void* ptr = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (ptr == nullptr) {
@@ -1166,6 +1183,7 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
   g_host_api.poll_touch     = api_poll_touch;
   g_host_api.get_unix_time  = api_get_unix_time;
   g_host_api.get_local_time = api_get_local_time;
+  g_host_api.file_remove    = api_file_remove;
 
   const int rc = esp_elf_register_symbol(kPocketBuddySymbols);
   Serial.printf("[runtime] Registered HostApi v%u symbol table (rc=%d)\n",
