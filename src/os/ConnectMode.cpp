@@ -217,6 +217,14 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
   </div>
   <div class="card">
+    <h2>User Profiles</h2>
+    <div id="profilesList">Loading...</div>
+    <div style="display:flex;gap:8px;margin-top:8px">
+      <input type="text" id="newProfName" placeholder="New profile name" style="margin:0;flex:1">
+      <button onclick="addProfile()">Add</button>
+    </div>
+  </div>
+  <div class="card">
     <h2>Home Wi-Fi (optional)</h2>
     <label>SSID</label>
     <input type="text" id="ssid" placeholder="Your Wi-Fi network">
@@ -311,6 +319,19 @@ async function refresh() {
     document.getElementById('setLauncherMode').value = String(st.launcher_mode);
   }
   if (st.wifi_ssid) document.getElementById('ssid').value = st.wifi_ssid;
+
+  try {
+    const pr = await (await fetch('/api/profiles')).json();
+    const pel = document.getElementById('profilesList');
+    pel.innerHTML = pr.profiles.map(p =>
+      `<div class="row"><div><b>${esc(p.name)}</b> ${p.active ? '<small>(Active)</small>' : ''}</div>` +
+      `<div style="display:flex;gap:6px">` +
+      (p.active ? '' : `<button class="sm" onclick="profileAct('switch',${p.id})">Switch</button>`) +
+      `<button class="ghost sm" onclick="renameProfile(${p.id},'${esc(p.name)}')">Rename</button>` +
+      (p.id > 0 ? `<button class="danger sm" onclick="deleteProfile(${p.id},'${esc(p.name)}')">Delete</button>` : '') +
+      `</div></div>`
+    ).join('');
+  } catch (_) {}
 
   try {
     const sy = await (await fetch('/api/reader-sync')).json();
@@ -536,6 +557,33 @@ async function syncBrowserTime() {
     });
     log(await res.text());
   } catch (e) { log('Error: ' + e.message); }
+}
+
+async function profileAct(action, id, name) {
+  try {
+    const res = await fetch('/api/profiles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, id, name })
+    });
+    log(await res.text());
+    await refresh();
+  } catch (e) { log('Error: ' + e.message); }
+}
+async function addProfile() {
+  const inp = document.getElementById('newProfName');
+  const name = inp.value.trim();
+  if (!name) return;
+  inp.value = '';
+  await profileAct('create', 0, name);
+}
+async function renameProfile(id, cur) {
+  const n = prompt('New profile name:', cur);
+  if (n && n.trim()) await profileAct('rename', id, n.trim());
+}
+async function deleteProfile(id, name) {
+  if (!confirm(`Delete profile ${name}?`)) return;
+  await profileAct('delete', id, '');
 }
 
 async function saveWifi() {
@@ -1329,7 +1377,71 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     server.send(200, "text/plain", "Saved! Re-enter Connect Mode to join.");
   });
 
-  // --- E-Reader Sync Config (/data/com.pocketbuddy.reader/sync.txt) ---
+  // --- User Profiles API ---
+
+  server.on("/api/profiles", HTTP_GET, [&]() {
+    ProfileRoster roster;
+    ProfileStore::loadRoster(roster);
+    JsonDocument doc;
+    doc["active_id"] = roster.active_id;
+    JsonArray arr = doc["profiles"].to<JsonArray>();
+    for (size_t i = 0; i < kMaxProfiles; ++i) {
+      if (!roster.slots[i].used) continue;
+      JsonObject obj = arr.add<JsonObject>();
+      obj["id"]     = roster.slots[i].id;
+      obj["name"]   = roster.slots[i].name;
+      obj["active"] = (roster.slots[i].id == roster.active_id);
+    }
+    String out;
+    serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  server.on("/api/profiles", HTTP_POST, [&]() {
+    JsonDocument doc;
+    if (deserializeJson(doc, server.arg("plain"))) {
+      server.send(400, "text/plain", "Invalid JSON");
+      return;
+    }
+    const char* action = doc["action"] | "";
+    const uint8_t id   = static_cast<uint8_t>(doc["id"] | 0);
+    const char* name   = doc["name"] | "";
+
+    if (std::strcmp(action, "switch") == 0) {
+      if (!ProfileStore::switchProfile(id, settings)) {
+        server.send(400, "text/plain", "Invalid profile");
+        return;
+      }
+      AppRuntime::syncSettings(settings);
+      std::snprintf(lastStatus, sizeof(lastStatus), "Switched profile");
+      needsUiUpdate = true;
+      server.send(200, "text/plain", "Switched profile!");
+    } else if (std::strcmp(action, "create") == 0) {
+      uint8_t newId = 0;
+      if (!ProfileStore::createProfile(name, newId)) {
+        server.send(400, "text/plain", "Max 4 profiles reached");
+        return;
+      }
+      server.send(200, "text/plain", "Profile created!");
+    } else if (std::strcmp(action, "rename") == 0) {
+      if (!ProfileStore::renameProfile(id, name)) {
+        server.send(400, "text/plain", "Rename failed");
+        return;
+      }
+      server.send(200, "text/plain", "Profile renamed!");
+    } else if (std::strcmp(action, "delete") == 0) {
+      if (!ProfileStore::deleteProfile(id, settings)) {
+        server.send(400, "text/plain", "Cannot delete profile");
+        return;
+      }
+      AppRuntime::syncSettings(settings);
+      server.send(200, "text/plain", "Profile deleted!");
+    } else {
+      server.send(400, "text/plain", "Unknown action");
+    }
+  });
+
+  // --- E-Reader Sync Config (/data/com.pocketbuddy.reader/sync.txt, per active profile) ---
   static constexpr const char* kReaderSyncPath = "/data/com.pocketbuddy.reader/sync.txt";
 
   server.on("/api/reader-sync", HTTP_GET, [&]() {
@@ -1338,9 +1450,12 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     doc["opds_user"]   = "";
     doc["kosync_url"]  = "";
     doc["kosync_user"] = "";
+    char syncPath[160];
+    ProfileStore::mapAppDataPath(settings.active_profile_id, kReaderSyncPath,
+                                 syncPath, sizeof(syncPath));
     if (board.isSdMounted()) {
       board.prepareSdSpi();
-      File f = SD.open(kReaderSyncPath, FILE_READ);
+      File f = SD.open(syncPath, FILE_READ);
       if (f) {
         while (f.available()) {
           String line = f.readStringUntil('\n');
@@ -1372,10 +1487,13 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
       server.send(400, "text/plain", "Invalid JSON");
       return;
     }
+    char syncPath[160];
+    ProfileStore::mapAppDataPath(settings.active_profile_id, kReaderSyncPath,
+                                 syncPath, sizeof(syncPath));
     // Preserve existing passwords if the browser left password fields blank.
     String curOpdsPass, curKoPass;
     board.prepareSdSpi();
-    if (File rf = SD.open(kReaderSyncPath, FILE_READ)) {
+    if (File rf = SD.open(syncPath, FILE_READ)) {
       while (rf.available()) {
         String line = rf.readStringUntil('\n');
         line.trim();
@@ -1394,10 +1512,10 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     const String koPass   = (doc["kosync_pass"].is<const char*>() && std::strlen(doc["kosync_pass"].as<const char*>()) > 0)
         ? String(doc["kosync_pass"].as<const char*>()) : curKoPass;
 
-    ensureParentDirs(board, kReaderSyncPath);
+    ensureParentDirs(board, syncPath);
     board.prepareSdSpi();
-    if (SD.exists(kReaderSyncPath)) SD.remove(kReaderSyncPath);
-    File wf = SD.open(kReaderSyncPath, FILE_WRITE);
+    if (SD.exists(syncPath)) SD.remove(syncPath);
+    File wf = SD.open(syncPath, FILE_WRITE);
     if (!wf) {
       server.send(500, "text/plain", "Failed to save sync.txt");
       return;
