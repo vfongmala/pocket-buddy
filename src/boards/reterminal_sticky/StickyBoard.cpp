@@ -8,6 +8,7 @@
 #include <cstring>
 #include <ctime>
 #include <driver/gpio.h>
+#include <driver/uart.h>
 #include <esp_sleep.h>
 #include <esp_timer.h>
 #include <sys/time.h>
@@ -866,6 +867,8 @@ void StickyBoard::enterLightSleep(uint32_t maxMs) {
     maxMs = 150;
   }
   esp_sleep_enable_gpio_wakeup();
+  uart_set_wakeup_threshold(UART_NUM_0, 3);
+  esp_sleep_enable_uart_wakeup(0);
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(maxMs) * 1000ULL);
 
   esp_light_sleep_start();

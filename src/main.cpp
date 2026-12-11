@@ -14,6 +14,7 @@
 #include "os/ConnectMode.h"
 #include "os/OtaUpdater.h"
 #include "os/PowerMenu.h"
+#include "os/SerialTransfer.h"
 #include "os/SleepScreen.h"
 #include "os/SystemSettings.h"
 #include "os/TouchKeyboard.h"
@@ -2486,6 +2487,7 @@ void handleTouch(BoardHal& board, const TouchEvent& tev) {
 }  // namespace
 
 void setup() {
+  Serial.setRxBufferSize(4608);
   Serial.begin(115200);
   BoardHal& board = getBoard();
   board.init();
@@ -2539,6 +2541,16 @@ void setup() {
 
 void loop() {
   BoardHal& board = getBoard();
+
+  bool xferRefresh = false;
+  if (SerialTransfer::poll(board, g_registry, xferRefresh)) {
+    if (xferRefresh && (g_screen == OsScreen::Launcher || g_screen == OsScreen::AppSettings)) {
+      renderCurrentScreen(board, true);
+    }
+    g_last_act_ms = millis();
+    return;
+  }
+
   const LogicalEvent ev = board.pollEvent();
 
   if (ev != LogicalEvent::None) {
@@ -2579,8 +2591,9 @@ void loop() {
 
   if ((millis() - g_last_act_ms) >= kActivePollWindowMs) {
     board.enterLightSleep(500);
-    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
-      // Stay in fast active polling so debounce captures the full press + release.
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    if (cause == ESP_SLEEP_WAKEUP_GPIO || cause == ESP_SLEEP_WAKEUP_UART) {
+      // Stay in fast active polling so debounce / serial transfer captures everything.
       g_last_act_ms = millis();
     }
   } else {
