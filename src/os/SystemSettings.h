@@ -21,7 +21,13 @@ enum class LauncherViewMode : uint8_t {
   Thumbnail = 2,
 };
 
-constexpr size_t kMaxProfiles = 4;
+constexpr size_t kMaxProfiles  = 4;
+constexpr size_t kMaxSavedWifi = 5;
+
+struct SavedWifi {
+  char ssid[33] = {};
+  char pass[65] = {};
+};
 
 struct UserProfile {
   uint8_t id       = 0;     // Stable slot ID 0..3 (slot 0 is Default, cannot be deleted)
@@ -53,6 +59,8 @@ struct SystemSettings {
   // Shared device-level settings (stored in pb_sys)
   char                wifi_ssid[33]            = {};
   char                wifi_pass[65]            = {};
+  SavedWifi           saved_wifi[kMaxSavedWifi];
+  uint8_t             saved_wifi_count         = 0;
   int16_t             tz_offset_min            = 0;    // Minutes from UTC (e.g. +660 = UTC+11:00)
   bool                use_24h_clock            = true;
   uint8_t             active_profile_id        = 0;    // Active profile slot (0..3)
@@ -77,6 +85,14 @@ class SettingsStore {
   static bool        formatLocalTime(const SystemSettings& s, char* buf, size_t len);
   static bool        formatLocalDateTime(const SystemSettings& s, char* buf, size_t len);
   static bool        syncTimeViaNtp(BoardHal& board, const SystemSettings& s, uint32_t timeoutMs = 8000);
+
+  // Multi-Wi-Fi helpers (up to kMaxSavedWifi saved networks).
+  static void        upsertSavedWifi(SystemSettings& s, const char* ssid, const char* pass);
+  static bool        removeSavedWifi(SystemSettings& s, const char* ssid);
+  static const char* findSavedWifiPass(const SystemSettings& s, const char* ssid);
+  // Connects to the strongest visible saved Wi-Fi network (or directly if only 1 saved).
+  static bool        connectBestSavedWifi(const SystemSettings& s, uint32_t timeoutMs = 10000,
+                                          char* outConnectedSsid = nullptr, size_t outSsidLen = 0);
 };
 
 class ProfileStore {

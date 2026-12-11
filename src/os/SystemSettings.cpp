@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <WiFi.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -123,6 +124,30 @@ void SettingsStore::load(SystemSettings& out) {
   if (prefs.begin(kPrefsNamespace, true)) {
     prefs.getString("wifi_ssid", out.wifi_ssid, sizeof(out.wifi_ssid));
     prefs.getString("wifi_pass", out.wifi_pass, sizeof(out.wifi_pass));
+    const uint8_t wcnt = prefs.getUChar("wf_cnt", 0);
+    out.saved_wifi_count = 0;
+    for (uint8_t i = 0; i < wcnt && i < kMaxSavedWifi; ++i) {
+      char ks[12], kp[12];
+      std::snprintf(ks, sizeof(ks), "wf_s%u", static_cast<unsigned>(i));
+      std::snprintf(kp, sizeof(kp), "wf_p%u", static_cast<unsigned>(i));
+      char sbuf[33] = {}, pbuf[65] = {};
+      prefs.getString(ks, sbuf, sizeof(sbuf));
+      prefs.getString(kp, pbuf, sizeof(pbuf));
+      if (sbuf[0] != '\0') {
+        std::strncpy(out.saved_wifi[out.saved_wifi_count].ssid, sbuf, sizeof(sbuf) - 1);
+        std::strncpy(out.saved_wifi[out.saved_wifi_count].pass, pbuf, sizeof(pbuf) - 1);
+        ++out.saved_wifi_count;
+      }
+    }
+    // Migrate legacy single Wi-Fi slot if wf_cnt wasn't populated yet.
+    if (out.saved_wifi_count == 0 && out.wifi_ssid[0] != '\0') {
+      std::strncpy(out.saved_wifi[0].ssid, out.wifi_ssid, sizeof(out.saved_wifi[0].ssid) - 1);
+      std::strncpy(out.saved_wifi[0].pass, out.wifi_pass, sizeof(out.saved_wifi[0].pass) - 1);
+      out.saved_wifi_count = 1;
+    } else if (out.saved_wifi_count > 0) {
+      std::strncpy(out.wifi_ssid, out.saved_wifi[0].ssid, sizeof(out.wifi_ssid) - 1);
+      std::strncpy(out.wifi_pass, out.saved_wifi[0].pass, sizeof(out.wifi_pass) - 1);
+    }
     out.tz_offset_min = prefs.getShort("tz_min", out.tz_offset_min);
     out.use_24h_clock = prefs.getBool("clk_24h", out.use_24h_clock);
     prefs.end();
@@ -140,6 +165,19 @@ void SettingsStore::save(const SystemSettings& s) {
   if (prefs.begin(kPrefsNamespace, false)) {
     prefs.putString("wifi_ssid", s.wifi_ssid);
     prefs.putString("wifi_pass", s.wifi_pass);
+    prefs.putUChar("wf_cnt", s.saved_wifi_count);
+    for (uint8_t i = 0; i < kMaxSavedWifi; ++i) {
+      char ks[12], kp[12];
+      std::snprintf(ks, sizeof(ks), "wf_s%u", static_cast<unsigned>(i));
+      std::snprintf(kp, sizeof(kp), "wf_p%u", static_cast<unsigned>(i));
+      if (i < s.saved_wifi_count) {
+        prefs.putString(ks, s.saved_wifi[i].ssid);
+        prefs.putString(kp, s.saved_wifi[i].pass);
+      } else {
+        prefs.putString(ks, "");
+        prefs.putString(kp, "");
+      }
+    }
     prefs.putShort("tz_min", s.tz_offset_min);
     prefs.putBool("clk_24h", s.use_24h_clock);
     prefs.putUChar("prof_act", s.active_profile_id);
@@ -298,6 +336,128 @@ bool SettingsStore::syncTimeViaNtp(BoardHal& board, const SystemSettings& s, uin
   board.writeRtcUtc(now);
   Serial.printf("[rtc] NTP synced UTC=%ld\n", static_cast<long>(now));
   return true;
+}
+
+void SettingsStore::upsertSavedWifi(SystemSettings& s, const char* ssid, const char* pass) {
+  if (ssid == nullptr || ssid[0] == '\0') return;
+  const char* p = (pass != nullptr) ? pass : "";
+
+  int existingIdx = -1;
+  for (uint8_t i = 0; i < s.saved_wifi_count; ++i) {
+    if (std::strcmp(s.saved_wifi[i].ssid, ssid) == 0) {
+      existingIdx = static_cast<int>(i);
+      break;
+    }
+  }
+
+  SavedWifi entry{};
+  std::strncpy(entry.ssid, ssid, sizeof(entry.ssid) - 1);
+  std::strncpy(entry.pass, p, sizeof(entry.pass) - 1);
+
+  if (existingIdx >= 0) {
+    for (int i = existingIdx; i > 0; --i) {
+      s.saved_wifi[i] = s.saved_wifi[i - 1];
+    }
+    s.saved_wifi[0] = entry;
+  } else {
+    const uint8_t newCount = (s.saved_wifi_count < kMaxSavedWifi)
+                                 ? static_cast<uint8_t>(s.saved_wifi_count + 1)
+                                 : static_cast<uint8_t>(kMaxSavedWifi);
+    for (int i = static_cast<int>(newCount) - 1; i > 0; --i) {
+      s.saved_wifi[i] = s.saved_wifi[i - 1];
+    }
+    s.saved_wifi[0] = entry;
+    s.saved_wifi_count = newCount;
+  }
+
+  std::strncpy(s.wifi_ssid, s.saved_wifi[0].ssid, sizeof(s.wifi_ssid) - 1);
+  s.wifi_ssid[sizeof(s.wifi_ssid) - 1] = '\0';
+  std::strncpy(s.wifi_pass, s.saved_wifi[0].pass, sizeof(s.wifi_pass) - 1);
+  s.wifi_pass[sizeof(s.wifi_pass) - 1] = '\0';
+}
+
+bool SettingsStore::removeSavedWifi(SystemSettings& s, const char* ssid) {
+  if (ssid == nullptr || ssid[0] == '\0') return false;
+  int found = -1;
+  for (uint8_t i = 0; i < s.saved_wifi_count; ++i) {
+    if (std::strcmp(s.saved_wifi[i].ssid, ssid) == 0) {
+      found = static_cast<int>(i);
+      break;
+    }
+  }
+  if (found < 0) return false;
+
+  for (int i = found; i + 1 < static_cast<int>(s.saved_wifi_count); ++i) {
+    s.saved_wifi[i] = s.saved_wifi[i + 1];
+  }
+  --s.saved_wifi_count;
+  s.saved_wifi[s.saved_wifi_count] = SavedWifi{};
+
+  if (s.saved_wifi_count > 0) {
+    std::strncpy(s.wifi_ssid, s.saved_wifi[0].ssid, sizeof(s.wifi_ssid) - 1);
+    s.wifi_ssid[sizeof(s.wifi_ssid) - 1] = '\0';
+    std::strncpy(s.wifi_pass, s.saved_wifi[0].pass, sizeof(s.wifi_pass) - 1);
+    s.wifi_pass[sizeof(s.wifi_pass) - 1] = '\0';
+  } else {
+    s.wifi_ssid[0] = '\0';
+    s.wifi_pass[0] = '\0';
+  }
+  return true;
+}
+
+const char* SettingsStore::findSavedWifiPass(const SystemSettings& s, const char* ssid) {
+  if (ssid == nullptr || ssid[0] == '\0') return nullptr;
+  for (uint8_t i = 0; i < s.saved_wifi_count; ++i) {
+    if (std::strcmp(s.saved_wifi[i].ssid, ssid) == 0) {
+      return s.saved_wifi[i].pass;
+    }
+  }
+  return nullptr;
+}
+
+bool SettingsStore::connectBestSavedWifi(const SystemSettings& s, uint32_t timeoutMs,
+                                         char* outConnectedSsid, size_t outSsidLen) {
+  if (s.saved_wifi_count == 0) {
+    return false;
+  }
+
+  int bestIdx = 0;
+  if (s.saved_wifi_count > 1) {
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(true);
+    delay(60);
+    const int n = WiFi.scanNetworks(/*async=*/false, /*show_hidden=*/false);
+    int32_t bestRssi = -999;
+    for (int i = 0; i < n; ++i) {
+      const String foundSsid = WiFi.SSID(i);
+      const int32_t rssi = WiFi.RSSI(i);
+      for (uint8_t j = 0; j < s.saved_wifi_count; ++j) {
+        if (foundSsid == s.saved_wifi[j].ssid && rssi > bestRssi) {
+          bestRssi = rssi;
+          bestIdx  = static_cast<int>(j);
+        }
+      }
+    }
+    WiFi.scanDelete();
+  }
+
+  const SavedWifi& target = s.saved_wifi[bestIdx];
+  Serial.printf("[wifi] Connecting to '%s'...\n", target.ssid);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(target.ssid, target.pass);
+  const uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
+    delay(100);
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    if (outConnectedSsid != nullptr && outSsidLen > 0) {
+      std::strncpy(outConnectedSsid, target.ssid, outSsidLen - 1);
+      outConnectedSsid[outSsidLen - 1] = '\0';
+    }
+    return true;
+  }
+  WiFi.disconnect(true);
+  return false;
 }
 
 void ProfileStore::loadRoster(ProfileRoster& out) {

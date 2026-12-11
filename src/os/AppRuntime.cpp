@@ -677,30 +677,22 @@ void api_ui_draw_progress_bar(int16_t x, int16_t y, int16_t w, int16_t h, uint8_
 // --- HostApi v3: PbNetApi (on-demand Wi-Fi, HTTP/HTTPS & KOReader MD5) ---
 
 bool api_net_connect_wifi(uint32_t timeout_ms) {
-  if (g_settings == nullptr || g_settings->wifi_ssid[0] == '\0') {
-    Serial.println("[net] No saved Home Wi-Fi credentials");
+  if (g_settings == nullptr || g_settings->saved_wifi_count == 0) {
+    Serial.println("[net] No saved Wi-Fi credentials");
     return false;
   }
   if (WiFi.status() == WL_CONNECTED) {
     return true;
   }
   const uint32_t limit = (timeout_ms > 0) ? timeout_ms : 12000u;
-  Serial.printf("[net] Connecting to Wi-Fi '%s'...\n", g_settings->wifi_ssid);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(g_settings->wifi_ssid, g_settings->wifi_pass);
-  const uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - start) < limit) {
-    delay(100);
-  }
-  const bool ok = (WiFi.status() == WL_CONNECTED);
+  const bool ok = SettingsStore::connectBestSavedWifi(*g_settings, limit);
   if (ok) {
     Serial.printf("[net] Connected: %s\n", WiFi.localIP().toString().c_str());
-    if (g_board != nullptr && g_settings != nullptr && !SettingsStore::isClockValid()) {
+    if (g_board != nullptr && !SettingsStore::isClockValid()) {
       SettingsStore::syncTimeViaNtp(*g_board, *g_settings, 3000);
     }
   } else {
     Serial.println("[net] Wi-Fi connect timed out");
-    WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
   }
   return ok;

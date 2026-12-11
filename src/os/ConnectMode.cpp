@@ -124,10 +124,18 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
   .kv{display:grid;grid-template-columns:130px 1fr;gap:6px 12px;font-size:14px}
   .kv .k{color:var(--muted);font-weight:600}
   #log{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;background:#1f2937;color:#f9fafb;padding:10px 12px;border-radius:8px;white-space:pre-wrap;min-height:20px;margin-top:12px}
+  .hdr{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line);background:#fff}
+  .dot{width:8px;height:8px;border-radius:50%;background:#999}
+  .badge.on{border-color:#86efac;background:#f0fdf4;color:#166534}.badge.on .dot{background:#22c55e}
+  .badge.off{border-color:#fca5a5;background:#fef2f2;color:#991b1b}.badge.off .dot{background:#ef4444}
 </style>
 </head>
 <body>
-<h1>Pocket Buddy</h1>
+<div class="hdr">
+  <h1>Pocket Buddy</h1>
+  <span id="connBadge" class="badge"><span class="dot"></span>Connecting...</span>
+</div>
 <p class="sub" id="info">Loading device info...</p>
 
 <nav class="tabs" role="tablist">
@@ -141,6 +149,15 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
   <div class="card">
     <h2>Installed Apps</h2>
     <div id="apps">Loading...</div>
+  </div>
+  <div class="card" id="appSettingsCard" style="display:none">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+      <h2 id="appSetTitle" style="margin:0">App Settings</h2>
+      <button class="ghost sm" onclick="closeAppSettings()">Close</button>
+    </div>
+    <p class="hint" id="appSetProfile" style="margin:0 0 10px"></p>
+    <div id="appSetFields"></div>
+    <button onclick="saveAppSettings()">Save App Settings</button>
   </div>
   <div class="card">
     <h2>Install / Update App (.pba)</h2>
@@ -225,28 +242,13 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
   </div>
   <div class="card">
-    <h2>Home Wi-Fi (optional)</h2>
-    <label>SSID</label>
+    <h2>Saved Wi-Fi Networks (up to 5)</h2>
+    <div id="wifiList">Loading...</div>
+    <label>Add / Update SSID</label>
     <input type="text" id="ssid" placeholder="Your Wi-Fi network">
     <label>Password</label>
     <input type="password" id="pass" placeholder="Wi-Fi password">
-    <button onclick="saveWifi()">Save Wi-Fi Credentials</button>
-  </div>
-  <div class="card">
-    <h2>E-Reader Sync (BookOrbit / OPDS / KOSync)</h2>
-    <label>OPDS Catalog URL</label>
-    <input type="text" id="opdsUrl" placeholder="http://192.168.1.x:3000/api/v1/opds">
-    <label>OPDS Username</label>
-    <input type="text" id="opdsUser" placeholder="OPDS username">
-    <label>OPDS Password</label>
-    <input type="password" id="opdsPass" placeholder="OPDS password">
-    <label>KOSync Base URL</label>
-    <input type="text" id="koUrl" placeholder="http://192.168.1.x:3000/api/v1/koreader">
-    <label>KOSync Username</label>
-    <input type="text" id="koUser" placeholder="KOSync username">
-    <label>KOSync Password</label>
-    <input type="password" id="koPass" placeholder="KOSync password">
-    <button onclick="saveReaderSync()">Save Sync Settings</button>
+    <button onclick="saveWifi()">Add / Update Wi-Fi</button>
   </div>
 </section>
 
@@ -305,7 +307,9 @@ async function refresh() {
   else {
     el.innerHTML = apps.map(a =>
       `<div class="row"><div><b>${esc(a.name)}</b> <small>${esc(a.version)} (${esc(a.id)})</small></div>` +
-      `<button class="danger sm" onclick="delApp('${encodeURIComponent(a.id)}')">Remove</button></div>`
+      `<div class="actions">` +
+      (a.has_settings ? `<button class="ghost sm" onclick="openAppSettings('${encodeURIComponent(a.id)}','${esc(a.name)}')">Settings</button>` : '') +
+      `<button class="danger sm" onclick="delApp('${encodeURIComponent(a.id)}')">Remove</button></div></div>`
     ).join('');
   }
   const st = await (await fetch('/api/settings')).json();
@@ -318,7 +322,18 @@ async function refresh() {
   if (typeof st.launcher_mode === 'number') {
     document.getElementById('setLauncherMode').value = String(st.launcher_mode);
   }
-  if (st.wifi_ssid) document.getElementById('ssid').value = st.wifi_ssid;
+  const wlist = document.getElementById('wifiList');
+  if (wlist) {
+    const ssids = Array.isArray(st.saved_wifi) ? st.saved_wifi : (st.wifi_ssid ? [st.wifi_ssid] : []);
+    if (!ssids.length) {
+      wlist.innerHTML = '<div class="row"><div style="color:#666">No saved Wi-Fi networks.</div></div>';
+    } else {
+      wlist.innerHTML = ssids.map(s =>
+        `<div class="row"><div><b>${esc(s)}</b></div>` +
+        `<button class="danger sm" onclick="delWifi('${encodeURIComponent(s)}')">Forget</button></div>`
+      ).join('');
+    }
+  }
 
   try {
     const pr = await (await fetch('/api/profiles')).json();
@@ -331,14 +346,6 @@ async function refresh() {
       (p.id > 0 ? `<button class="danger sm" onclick="deleteProfile(${p.id},'${esc(p.name)}')">Delete</button>` : '') +
       `</div></div>`
     ).join('');
-  } catch (_) {}
-
-  try {
-    const sy = await (await fetch('/api/reader-sync')).json();
-    if (sy.opds_url) document.getElementById('opdsUrl').value = sy.opds_url;
-    if (sy.opds_user) document.getElementById('opdsUser').value = sy.opds_user;
-    if (sy.kosync_url) document.getElementById('koUrl').value = sy.kosync_url;
-    if (sy.kosync_user) document.getElementById('koUser').value = sy.kosync_user;
   } catch (_) {}
 }
 
@@ -362,6 +369,11 @@ async function openDir(path) {
   try {
     curDir = path || '/';
     renderCrumbs(curDir);
+    const upInp = document.getElementById('fsUploadInput');
+    if (upInp) {
+      const isWpDir = (curDir === '/wallpapers' || curDir.startsWith('/wallpapers/'));
+      upInp.accept = isWpDir ? 'image/jpeg,image/png,image/bmp,image/gif,image/webp,.jpg,.jpeg,.png,.bmp,.gif,.webp' : '';
+    }
     const res = await fetch('/api/fs?path=' + encodeURIComponent(curDir));
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
@@ -450,7 +462,12 @@ async function fsUploadFiles(fileList) {
     for (let i = 0; i < files.length; ++i) {
       let f = files[i];
       let uploadName = f.name;
-      if (curDir === '/wallpapers' && /\.(jpe?g|png|bmp|gif|webp)$/i.test(f.name)) {
+      const isWpDir = (curDir === '/wallpapers' || curDir.startsWith('/wallpapers/'));
+      if (isWpDir) {
+        if (!/\.(jpe?g|png|bmp|gif|webp)$/i.test(f.name)) {
+          log(`Skipped ${f.name}: /wallpapers only accepts image files (.jpg, .png, .bmp, .gif, .webp).`);
+          continue;
+        }
         log(`Resizing wallpaper ${f.name} to 480x800...`);
         const resized = await resizeWallpaperForSticky(f);
         f = resized.blob;
@@ -516,6 +533,65 @@ async function installPba() {
     if (!res.ok) throw new Error(txt);
     log(txt + ' Exit Connect Mode on Sticky to launch.');
     await refresh();
+  } catch (e) { log('Error: ' + e.message); }
+}
+
+let activeAppSettingsId = '';
+let activeAppSettingsSchema = [];
+
+function closeAppSettings() {
+  activeAppSettingsId = '';
+  activeAppSettingsSchema = [];
+  document.getElementById('appSettingsCard').style.display = 'none';
+}
+
+async function openAppSettings(encId, appName) {
+  const id = decodeURIComponent(encId);
+  try {
+    const res = await fetch('/api/app-settings?id=' + encodeURIComponent(id));
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    activeAppSettingsId = id;
+    activeAppSettingsSchema = data.schema || [];
+    document.getElementById('appSetTitle').textContent = (appName || id) + ' Settings';
+    document.getElementById('appSetProfile').textContent = 'Saving for active profile: ' + (data.profile || 'Default');
+    const vals = data.values || {};
+    const setPw = data.set_passwords || {};
+    document.getElementById('appSetFields').innerHTML = activeAppSettingsSchema.map(f => {
+      const fid = 'appset_' + f.key;
+      const v = vals[f.key] != null ? String(vals[f.key]) : '';
+      if (f.type === 'select' && Array.isArray(f.options)) {
+        const opts = f.options.map(o => `<option value="${esc(o)}"${o === v ? ' selected' : ''}>${esc(o)}</option>`).join('');
+        return `<label>${esc(f.label || f.key)}</label><select id="${esc(fid)}">${opts}</select>`;
+      }
+      if (f.type === 'checkbox') {
+        const chk = (v === '1' || v === 'true') ? ' checked' : '';
+        return `<label style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><input type="checkbox" id="${esc(fid)}" style="width:auto;margin:0"${chk}> ${esc(f.label || f.key)}</label>`;
+      }
+      const itype = (f.type === 'password' || f.type === 'number') ? f.type : 'text';
+      const ph = (f.type === 'password' && setPw[f.key]) ? 'Saved (leave blank to keep)' : (f.placeholder || '');
+      return `<label>${esc(f.label || f.key)}</label><input type="${itype}" id="${esc(fid)}" value="${f.type === 'password' ? '' : esc(v)}" placeholder="${esc(ph)}">`;
+    }).join('');
+    document.getElementById('appSettingsCard').style.display = 'block';
+  } catch (e) { log('App Settings Error: ' + e.message); }
+}
+
+async function saveAppSettings() {
+  if (!activeAppSettingsId) return;
+  try {
+    const body = {};
+    for (const f of activeAppSettingsSchema) {
+      const el = document.getElementById('appset_' + f.key);
+      if (!el) continue;
+      if (f.type === 'checkbox') body[f.key] = el.checked ? '1' : '0';
+      else body[f.key] = el.value.trim();
+    }
+    const res = await fetch('/api/app-settings?id=' + encodeURIComponent(activeAppSettingsId), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    log(await res.text());
   } catch (e) { log('Error: ' + e.message); }
 }
 
@@ -589,31 +665,23 @@ async function deleteProfile(id, name) {
 async function saveWifi() {
   const ssid = document.getElementById('ssid').value.trim();
   const pass = document.getElementById('pass').value;
+  if (!ssid) return log('Enter an SSID first.');
   const res = await fetch('/api/wifi', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ssid, pass })
   });
   log(await res.text());
+  document.getElementById('ssid').value = '';
+  document.getElementById('pass').value = '';
+  await refresh();
 }
-
-async function saveReaderSync() {
-  try {
-    const body = {
-      opds_url: document.getElementById('opdsUrl').value.trim(),
-      opds_user: document.getElementById('opdsUser').value.trim(),
-      opds_pass: document.getElementById('opdsPass').value,
-      kosync_url: document.getElementById('koUrl').value.trim(),
-      kosync_user: document.getElementById('koUser').value.trim(),
-      kosync_pass: document.getElementById('koPass').value
-    };
-    const res = await fetch('/api/reader-sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    log(await res.text());
-  } catch (e) { log('Sync Save Error: ' + e.message); }
+async function delWifi(encSsid) {
+  const ssid = decodeURIComponent(encSsid);
+  if (!confirm(`Forget saved Wi-Fi "${ssid}"?`)) return;
+  const res = await fetch('/api/wifi?ssid=' + encodeURIComponent(ssid), { method: 'DELETE' });
+  log(await res.text());
+  await refresh();
 }
 
 async function pushOta() {
@@ -642,7 +710,40 @@ async function pullOta() {
 
 const initHash = location.hash.replace('#', '');
 if (['apps','files','settings','system'].includes(initHash)) switchTab(initHash);
-refresh();
+let wasOnline = false;
+function setConnState(online) {
+  const b = document.getElementById('connBadge');
+  if (!b) return;
+  b.className = 'badge ' + (online ? 'on' : 'off');
+  b.innerHTML = online
+    ? '<span class="dot"></span>Connected'
+    : '<span class="dot"></span>Disconnected';
+  if (online && !wasOnline) {
+    wasOnline = true;
+    refresh().catch(() => {});
+  } else if (!online && wasOnline) {
+    wasOnline = false;
+    log('Sticky disconnected (Connect Mode closed or unreachable).');
+  }
+}
+
+async function pollConnection() {
+  if (document.visibilityState !== 'visible') return;
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 2500);
+  try {
+    const res = await fetch('/api/info', { signal: ctrl.signal, cache: 'no-store' });
+    setConnState(res.ok);
+  } catch (_) {
+    setConnState(false);
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
+refresh().then(() => setConnState(true)).catch(() => setConnState(false));
+setInterval(pollConnection, 4000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollConnection(); });
 </script>
 </body>
 </html>)HTML";
@@ -764,26 +865,17 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
   char   ssid[40]  = {};
   String ipStr;
 
-  if (settings.wifi_ssid[0] != '\0') {
-    drawConnectScreen(board, false, true, settings.wifi_ssid, nullptr,
-                      "connecting...", "Joining Wi-Fi...");
+  if (settings.saved_wifi_count > 0) {
+    drawConnectScreen(board, false, true,
+                      (settings.saved_wifi_count > 1) ? "Saved Wi-Fi" : settings.wifi_ssid,
+                      nullptr, "connecting...", "Joining Wi-Fi...");
     board.refresh(true);
 
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(settings.wifi_ssid, settings.wifi_pass);
-    const uint32_t start = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - start) < kStaTimeoutMs) {
-      delay(100);
-    }
-
-    if (WiFi.status() == WL_CONNECTED) {
+    if (SettingsStore::connectBestSavedWifi(settings, kStaTimeoutMs, ssid, sizeof(ssid))) {
       isApMode  = false;
       showUrlQr = true;
-      std::strncpy(ssid, settings.wifi_ssid, sizeof(ssid) - 1);
       ipStr = WiFi.localIP().toString();
       SettingsStore::syncTimeViaNtp(board, settings, 4000);
-    } else {
-      WiFi.disconnect(true);
     }
   }
 
@@ -1051,7 +1143,11 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     doc["use_24h_clock"]     = settings.use_24h_clock;
     doc["launcher_mode"]     = static_cast<uint8_t>(settings.launcher_mode);
     doc["wifi_ssid"]         = settings.wifi_ssid;
-    doc["wifi_configured"]   = (settings.wifi_ssid[0] != '\0');
+    doc["wifi_configured"]   = (settings.saved_wifi_count > 0);
+    JsonArray warr           = doc["saved_wifi"].to<JsonArray>();
+    for (uint8_t i = 0; i < settings.saved_wifi_count; ++i) {
+      warr.add(settings.saved_wifi[i].ssid);
+    }
     String out;
     serializeJson(doc, out);
     server.send(200, "application/json", out);
@@ -1126,6 +1222,47 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     server.send(200, "text/plain", String("Clock synced: ") + dt);
   });
 
+  // --- Generic App Settings Schema Loader & API ---
+
+  auto loadAppSchema = [&](const String& appId, JsonDocument& schemaDoc, String& outFile) -> bool {
+    outFile = "settings.txt";
+    if (board.isSdMounted()) {
+      const String mfPath = "/apps/" + appId + "/manifest.json";
+      board.prepareSdSpi();
+      if (File mf = SD.open(mfPath, FILE_READ)) {
+        JsonDocument mdoc;
+        if (!deserializeJson(mdoc, mf)) {
+          if (mdoc["settings_file"].is<const char*>()) {
+            const char* sf = mdoc["settings_file"].as<const char*>();
+            if (sf != nullptr && sf[0] != '\0' && std::strchr(sf, '/') == nullptr) {
+              outFile = sf;
+            }
+          }
+          if (mdoc["settings_schema"].is<JsonArray>() &&
+              mdoc["settings_schema"].as<JsonArray>().size() > 0) {
+            schemaDoc.set(mdoc["settings_schema"]);
+            mf.close();
+            return true;
+          }
+        }
+        mf.close();
+      }
+    }
+    // Built-in fallback schema for com.pocketbuddy.reader (works before .pba manifest update).
+    if (appId == "com.pocketbuddy.reader") {
+      outFile = "sync.txt";
+      static constexpr const char* kReaderSchemaJson =
+          R"([{"key":"opds_url","label":"OPDS Catalog URL","type":"text","placeholder":"http://192.168.1.x:3000/api/v1/opds"},)"
+          R"({"key":"opds_user","label":"OPDS Username","type":"text","placeholder":"OPDS username"},)"
+          R"({"key":"opds_pass","label":"OPDS Password","type":"password","placeholder":"OPDS password"},)"
+          R"({"key":"kosync_url","label":"KOSync Base URL","type":"text","placeholder":"http://192.168.1.x:3000/api/v1/koreader"},)"
+          R"({"key":"kosync_user","label":"KOSync Username","type":"text","placeholder":"KOSync username"},)"
+          R"({"key":"kosync_pass","label":"KOSync Password","type":"password","placeholder":"KOSync password"}])";
+      return deserializeJson(schemaDoc, kReaderSchemaJson) == DeserializationError::Ok;
+    }
+    return false;
+  };
+
   // --- Apps API ---
 
   server.on("/api/apps", HTTP_GET, [&]() {
@@ -1134,15 +1271,146 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     JsonArray arr = doc.to<JsonArray>();
     for (size_t i = 0; i < registry.count(); ++i) {
       const AppEntry& a = registry.at(i);
-      JsonObject obj    = arr.add<JsonObject>();
-      obj["id"]         = a.id;
-      obj["name"]       = a.name;
-      obj["version"]    = a.version;
-      obj["compatible"] = a.compatible;
+      JsonDocument sdoc;
+      String sf;
+      JsonObject obj      = arr.add<JsonObject>();
+      obj["id"]           = a.id;
+      obj["name"]         = a.name;
+      obj["version"]      = a.version;
+      obj["compatible"]   = a.compatible;
+      obj["has_settings"] = loadAppSchema(String(a.id), sdoc, sf);
     }
     String out;
     serializeJson(doc, out);
     server.send(200, "application/json", out);
+  });
+
+  server.on("/api/app-settings", HTTP_GET, [&]() {
+    const String id = server.arg("id");
+    if (id.isEmpty() || id.indexOf('/') >= 0 || id.indexOf("..") >= 0) {
+      server.send(400, "text/plain", "Invalid app id");
+      return;
+    }
+    JsonDocument schemaDoc;
+    String settingsFile;
+    if (!loadAppSchema(id, schemaDoc, settingsFile)) {
+      server.send(404, "text/plain", "App has no configurable settings");
+      return;
+    }
+
+    char rawPath[128];
+    std::snprintf(rawPath, sizeof(rawPath), "/data/%s/%s", id.c_str(), settingsFile.c_str());
+    char mappedPath[160];
+    ProfileStore::mapAppDataPath(settings.active_profile_id, rawPath, mappedPath, sizeof(mappedPath));
+
+    JsonDocument outDoc;
+    outDoc["id"] = id;
+    char profName[24];
+    ProfileStore::activeProfileName(settings.active_profile_id, profName, sizeof(profName));
+    outDoc["profile"] = profName;
+    outDoc["schema"]  = schemaDoc.as<JsonArray>();
+    JsonObject vals   = outDoc["values"].to<JsonObject>();
+    JsonObject setPw  = outDoc["set_passwords"].to<JsonObject>();
+
+    auto isPasswordKey = [&](const String& key) -> bool {
+      for (JsonObject f : schemaDoc.as<JsonArray>()) {
+        if (key == (f["key"] | "") && String(f["type"] | "") == "password") {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (board.isSdMounted()) {
+      board.prepareSdSpi();
+      if (File f = SD.open(mappedPath, FILE_READ)) {
+        while (f.available()) {
+          String line = f.readStringUntil('\n');
+          line.trim();
+          const int eq = line.indexOf('=');
+          if (eq <= 0) continue;
+          const String k = line.substring(0, eq);
+          const String v = line.substring(eq + 1);
+          if (isPasswordKey(k)) {
+            if (!v.isEmpty()) setPw[k] = true;
+          } else {
+            vals[k] = v;
+          }
+        }
+        f.close();
+      }
+    }
+
+    String out;
+    serializeJson(outDoc, out);
+    server.send(200, "application/json", out);
+  });
+
+  server.on("/api/app-settings", HTTP_POST, [&]() {
+    if (!board.isSdMounted()) {
+      server.send(503, "text/plain", "microSD not mounted");
+      return;
+    }
+    const String id = server.arg("id");
+    if (id.isEmpty() || id.indexOf('/') >= 0 || id.indexOf("..") >= 0) {
+      server.send(400, "text/plain", "Invalid app id");
+      return;
+    }
+    JsonDocument schemaDoc;
+    String settingsFile;
+    if (!loadAppSchema(id, schemaDoc, settingsFile)) {
+      server.send(404, "text/plain", "App has no configurable settings");
+      return;
+    }
+    JsonDocument bodyDoc;
+    if (deserializeJson(bodyDoc, server.arg("plain"))) {
+      server.send(400, "text/plain", "Invalid JSON");
+      return;
+    }
+
+    char rawPath[128];
+    std::snprintf(rawPath, sizeof(rawPath), "/data/%s/%s", id.c_str(), settingsFile.c_str());
+    char mappedPath[160];
+    ProfileStore::mapAppDataPath(settings.active_profile_id, rawPath, mappedPath, sizeof(mappedPath));
+
+    // Read existing key=values so blank password fields preserve saved secrets.
+    JsonDocument existingDoc;
+    board.prepareSdSpi();
+    if (File rf = SD.open(mappedPath, FILE_READ)) {
+      while (rf.available()) {
+        String line = rf.readStringUntil('\n');
+        line.trim();
+        const int eq = line.indexOf('=');
+        if (eq <= 0) continue;
+        existingDoc[line.substring(0, eq)] = line.substring(eq + 1);
+      }
+      rf.close();
+    }
+
+    ensureParentDirs(board, mappedPath);
+    board.prepareSdSpi();
+    if (SD.exists(mappedPath)) SD.remove(mappedPath);
+    File wf = SD.open(mappedPath, FILE_WRITE);
+    if (!wf) {
+      server.send(500, "text/plain", "Failed to save app settings");
+      return;
+    }
+
+    for (JsonObject f : schemaDoc.as<JsonArray>()) {
+      const char* key = f["key"] | "";
+      if (key[0] == '\0') continue;
+      const bool isPw = (String(f["type"] | "") == "password");
+      String val = bodyDoc[key] | "";
+      if (isPw && val.isEmpty()) {
+        val = existingDoc[key] | "";
+      }
+      wf.printf("%s=%s\n", key, val.c_str());
+    }
+    wf.close();
+
+    std::snprintf(lastStatus, sizeof(lastStatus), "Saved app settings");
+    needsUiUpdate = true;
+    server.send(200, "text/plain", "App settings saved!");
   });
 
   server.on("/api/apps", HTTP_DELETE, [&]() {
@@ -1367,14 +1635,29 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     }
     const char* newSsid = doc["ssid"] | "";
     const char* newPass = doc["pass"] | "";
-    std::strncpy(settings.wifi_ssid, newSsid, sizeof(settings.wifi_ssid) - 1);
-    settings.wifi_ssid[sizeof(settings.wifi_ssid) - 1] = '\0';
-    std::strncpy(settings.wifi_pass, newPass, sizeof(settings.wifi_pass) - 1);
-    settings.wifi_pass[sizeof(settings.wifi_pass) - 1] = '\0';
-    SettingsStore::save(settings);
-    std::snprintf(lastStatus, sizeof(lastStatus), "Saved Wi-Fi: %.28s", settings.wifi_ssid);
+    if (newSsid[0] != '\0') {
+      SettingsStore::upsertSavedWifi(settings, newSsid, newPass);
+      SettingsStore::save(settings);
+      std::snprintf(lastStatus, sizeof(lastStatus), "Saved Wi-Fi: %.28s", settings.wifi_ssid);
+    }
     needsUiUpdate = true;
     server.send(200, "text/plain", "Saved! Re-enter Connect Mode to join.");
+  });
+
+  server.on("/api/wifi", HTTP_DELETE, [&]() {
+    const String ssid = server.arg("ssid");
+    if (ssid.isEmpty()) {
+      server.send(400, "text/plain", "Missing ssid");
+      return;
+    }
+    if (!SettingsStore::removeSavedWifi(settings, ssid.c_str())) {
+      server.send(404, "text/plain", "Wi-Fi not found");
+      return;
+    }
+    SettingsStore::save(settings);
+    std::snprintf(lastStatus, sizeof(lastStatus), "Forgot Wi-Fi: %.24s", ssid.c_str());
+    needsUiUpdate = true;
+    server.send(200, "text/plain", String("Forgot ") + ssid);
   });
 
   // --- User Profiles API ---
