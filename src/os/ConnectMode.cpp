@@ -242,12 +242,13 @@ const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
   </div>
   <div class="card">
-    <h2>Home Wi-Fi (optional)</h2>
-    <label>SSID</label>
+    <h2>Saved Wi-Fi Networks (up to 5)</h2>
+    <div id="wifiList">Loading...</div>
+    <label>Add / Update SSID</label>
     <input type="text" id="ssid" placeholder="Your Wi-Fi network">
     <label>Password</label>
     <input type="password" id="pass" placeholder="Wi-Fi password">
-    <button onclick="saveWifi()">Save Wi-Fi Credentials</button>
+    <button onclick="saveWifi()">Add / Update Wi-Fi</button>
   </div>
 </section>
 
@@ -321,7 +322,18 @@ async function refresh() {
   if (typeof st.launcher_mode === 'number') {
     document.getElementById('setLauncherMode').value = String(st.launcher_mode);
   }
-  if (st.wifi_ssid) document.getElementById('ssid').value = st.wifi_ssid;
+  const wlist = document.getElementById('wifiList');
+  if (wlist) {
+    const ssids = Array.isArray(st.saved_wifi) ? st.saved_wifi : (st.wifi_ssid ? [st.wifi_ssid] : []);
+    if (!ssids.length) {
+      wlist.innerHTML = '<div class="row"><div style="color:#666">No saved Wi-Fi networks.</div></div>';
+    } else {
+      wlist.innerHTML = ssids.map(s =>
+        `<div class="row"><div><b>${esc(s)}</b></div>` +
+        `<button class="danger sm" onclick="delWifi('${encodeURIComponent(s)}')">Forget</button></div>`
+      ).join('');
+    }
+  }
 
   try {
     const pr = await (await fetch('/api/profiles')).json();
@@ -653,12 +665,23 @@ async function deleteProfile(id, name) {
 async function saveWifi() {
   const ssid = document.getElementById('ssid').value.trim();
   const pass = document.getElementById('pass').value;
+  if (!ssid) return log('Enter an SSID first.');
   const res = await fetch('/api/wifi', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ssid, pass })
   });
   log(await res.text());
+  document.getElementById('ssid').value = '';
+  document.getElementById('pass').value = '';
+  await refresh();
+}
+async function delWifi(encSsid) {
+  const ssid = decodeURIComponent(encSsid);
+  if (!confirm(`Forget saved Wi-Fi "${ssid}"?`)) return;
+  const res = await fetch('/api/wifi?ssid=' + encodeURIComponent(ssid), { method: 'DELETE' });
+  log(await res.text());
+  await refresh();
 }
 
 async function pushOta() {
@@ -1120,7 +1143,11 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     doc["use_24h_clock"]     = settings.use_24h_clock;
     doc["launcher_mode"]     = static_cast<uint8_t>(settings.launcher_mode);
     doc["wifi_ssid"]         = settings.wifi_ssid;
-    doc["wifi_configured"]   = (settings.wifi_ssid[0] != '\0');
+    doc["wifi_configured"]   = (settings.saved_wifi_count > 0);
+    JsonArray warr           = doc["saved_wifi"].to<JsonArray>();
+    for (uint8_t i = 0; i < settings.saved_wifi_count; ++i) {
+      warr.add(settings.saved_wifi[i].ssid);
+    }
     String out;
     serializeJson(doc, out);
     server.send(200, "application/json", out);
@@ -1615,6 +1642,22 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
     }
     needsUiUpdate = true;
     server.send(200, "text/plain", "Saved! Re-enter Connect Mode to join.");
+  });
+
+  server.on("/api/wifi", HTTP_DELETE, [&]() {
+    const String ssid = server.arg("ssid");
+    if (ssid.isEmpty()) {
+      server.send(400, "text/plain", "Missing ssid");
+      return;
+    }
+    if (!SettingsStore::removeSavedWifi(settings, ssid.c_str())) {
+      server.send(404, "text/plain", "Wi-Fi not found");
+      return;
+    }
+    SettingsStore::save(settings);
+    std::snprintf(lastStatus, sizeof(lastStatus), "Forgot Wi-Fi: %.24s", ssid.c_str());
+    needsUiUpdate = true;
+    server.send(200, "text/plain", String("Forgot ") + ssid);
   });
 
   // --- User Profiles API ---
