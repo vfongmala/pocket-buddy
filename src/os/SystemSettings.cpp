@@ -29,50 +29,123 @@ void ensureRtcInit() {
   }
 }
 
-}  // namespace
-
-void SettingsStore::load(SystemSettings& out) {
-  Preferences prefs;
-  if (!prefs.begin(kPrefsNamespace, true)) {
-    return;
-  }
-  out.sleep_timeout_sec = prefs.getUShort("timeout_s", out.sleep_timeout_sec);
-  out.font_size_preset  = prefs.getUChar("font_sz", out.font_size_preset);
-  const uint8_t wp      = prefs.getUChar("wallpaper", static_cast<uint8_t>(out.sleep_wallpaper));
-  out.sleep_wallpaper   = (wp <= 4) ? static_cast<SleepWallpaperStyle>(wp) : SleepWallpaperStyle::Minimal;
-  prefs.getString("wp_file", out.sleep_wallpaper_file, sizeof(out.sleep_wallpaper_file));
-  prefs.getString("wifi_ssid", out.wifi_ssid, sizeof(out.wifi_ssid));
-  prefs.getString("wifi_pass", out.wifi_pass, sizeof(out.wifi_pass));
-  out.tz_offset_min     = prefs.getShort("tz_min", out.tz_offset_min);
-  out.use_24h_clock     = prefs.getBool("clk_24h", out.use_24h_clock);
-  const uint8_t lm      = prefs.getUChar("lnch_mode", static_cast<uint8_t>(out.launcher_mode));
-  out.launcher_mode     = (lm <= 2) ? static_cast<LauncherViewMode>(lm) : LauncherViewMode::List;
-  prefs.end();
-
-  if (out.font_size_preset < 1 || out.font_size_preset > 3) {
-    out.font_size_preset = 2;
-  }
-  if (out.tz_offset_min < -720 || out.tz_offset_min > 840) {
-    out.tz_offset_min = 0;
-  }
-  applyTimezone(out.tz_offset_min);
+void profileNamespace(uint8_t id, char out[8]) {
+  std::snprintf(out, 8, "pb_u%u", static_cast<unsigned>(id % kMaxProfiles));
 }
 
-void SettingsStore::save(const SystemSettings& s) {
+void saveRosterLocked(const ProfileRoster& r) {
   Preferences prefs;
   if (!prefs.begin(kPrefsNamespace, false)) {
     return;
   }
-  prefs.putUShort("timeout_s", s.sleep_timeout_sec);
-  prefs.putUChar("font_sz", s.font_size_preset);
-  prefs.putUChar("wallpaper", static_cast<uint8_t>(s.sleep_wallpaper));
-  prefs.putString("wp_file", s.sleep_wallpaper_file);
-  prefs.putString("wifi_ssid", s.wifi_ssid);
-  prefs.putString("wifi_pass", s.wifi_pass);
-  prefs.putShort("tz_min", s.tz_offset_min);
-  prefs.putBool("clk_24h", s.use_24h_clock);
-  prefs.putUChar("lnch_mode", static_cast<uint8_t>(s.launcher_mode));
+  prefs.putUChar("prof_act", r.active_id);
+  for (size_t i = 0; i < kMaxProfiles; ++i) {
+    char kUsed[12], kName[12];
+    std::snprintf(kUsed, sizeof(kUsed), "prof_u%u", static_cast<unsigned>(i));
+    std::snprintf(kName, sizeof(kName), "prof_n%u", static_cast<unsigned>(i));
+    prefs.putBool(kUsed, r.slots[i].used);
+    prefs.putString(kName, r.slots[i].name);
+  }
   prefs.end();
+}
+
+void loadProfilePrefs(uint8_t profileId, SystemSettings& out) {
+  // Defaults for a fresh profile
+  out.sleep_timeout_sec       = 300;
+  out.font_size_preset        = 2;
+  out.sleep_wallpaper         = SleepWallpaperStyle::Minimal;
+  out.sleep_wallpaper_file[0] = '\0';
+  out.launcher_mode           = LauncherViewMode::List;
+
+  char ns[8];
+  profileNamespace(profileId, ns);
+
+  Preferences up;
+  bool hasProfileNs = false;
+  if (up.begin(ns, true)) {
+    hasProfileNs = up.isKey("inited");
+    if (hasProfileNs) {
+      out.sleep_timeout_sec = up.getUShort("timeout_s", out.sleep_timeout_sec);
+      out.font_size_preset  = up.getUChar("font_sz", out.font_size_preset);
+      const uint8_t wp      = up.getUChar("wallpaper", static_cast<uint8_t>(out.sleep_wallpaper));
+      out.sleep_wallpaper   = (wp <= 4) ? static_cast<SleepWallpaperStyle>(wp) : SleepWallpaperStyle::Minimal;
+      up.getString("wp_file", out.sleep_wallpaper_file, sizeof(out.sleep_wallpaper_file));
+      const uint8_t lm      = up.getUChar("lnch_mode", static_cast<uint8_t>(out.launcher_mode));
+      out.launcher_mode     = (lm <= 2) ? static_cast<LauncherViewMode>(lm) : LauncherViewMode::List;
+    }
+    up.end();
+  }
+
+  // Seamless one-time migration for Slot 0 from legacy pb_sys keys.
+  if (!hasProfileNs && profileId == 0) {
+    Preferences sys;
+    if (sys.begin(kPrefsNamespace, true)) {
+      out.sleep_timeout_sec = sys.getUShort("timeout_s", out.sleep_timeout_sec);
+      out.font_size_preset  = sys.getUChar("font_sz", out.font_size_preset);
+      const uint8_t wp      = sys.getUChar("wallpaper", static_cast<uint8_t>(out.sleep_wallpaper));
+      out.sleep_wallpaper   = (wp <= 4) ? static_cast<SleepWallpaperStyle>(wp) : SleepWallpaperStyle::Minimal;
+      sys.getString("wp_file", out.sleep_wallpaper_file, sizeof(out.sleep_wallpaper_file));
+      const uint8_t lm      = sys.getUChar("lnch_mode", static_cast<uint8_t>(out.launcher_mode));
+      out.launcher_mode     = (lm <= 2) ? static_cast<LauncherViewMode>(lm) : LauncherViewMode::List;
+      sys.end();
+    }
+  }
+
+  if (out.font_size_preset < 1 || out.font_size_preset > 3) {
+    out.font_size_preset = 2;
+  }
+}
+
+void saveProfilePrefs(const SystemSettings& s) {
+  char ns[8];
+  profileNamespace(s.active_profile_id, ns);
+  Preferences up;
+  if (!up.begin(ns, false)) {
+    return;
+  }
+  up.putBool("inited", true);
+  up.putUShort("timeout_s", s.sleep_timeout_sec);
+  up.putUChar("font_sz", s.font_size_preset);
+  up.putUChar("wallpaper", static_cast<uint8_t>(s.sleep_wallpaper));
+  up.putString("wp_file", s.sleep_wallpaper_file);
+  up.putUChar("lnch_mode", static_cast<uint8_t>(s.launcher_mode));
+  up.end();
+}
+
+}  // namespace
+
+void SettingsStore::load(SystemSettings& out) {
+  ProfileRoster roster;
+  ProfileStore::loadRoster(roster);
+  out.active_profile_id = roster.active_id;
+
+  Preferences prefs;
+  if (prefs.begin(kPrefsNamespace, true)) {
+    prefs.getString("wifi_ssid", out.wifi_ssid, sizeof(out.wifi_ssid));
+    prefs.getString("wifi_pass", out.wifi_pass, sizeof(out.wifi_pass));
+    out.tz_offset_min = prefs.getShort("tz_min", out.tz_offset_min);
+    out.use_24h_clock = prefs.getBool("clk_24h", out.use_24h_clock);
+    prefs.end();
+  }
+
+  if (out.tz_offset_min < -720 || out.tz_offset_min > 840) {
+    out.tz_offset_min = 0;
+  }
+  applyTimezone(out.tz_offset_min);
+  loadProfilePrefs(out.active_profile_id, out);
+}
+
+void SettingsStore::save(const SystemSettings& s) {
+  Preferences prefs;
+  if (prefs.begin(kPrefsNamespace, false)) {
+    prefs.putString("wifi_ssid", s.wifi_ssid);
+    prefs.putString("wifi_pass", s.wifi_pass);
+    prefs.putShort("tz_min", s.tz_offset_min);
+    prefs.putBool("clk_24h", s.use_24h_clock);
+    prefs.putUChar("prof_act", s.active_profile_id);
+    prefs.end();
+  }
+  saveProfilePrefs(s);
   applyTimezone(s.tz_offset_min);
 }
 
@@ -225,6 +298,157 @@ bool SettingsStore::syncTimeViaNtp(BoardHal& board, const SystemSettings& s, uin
   board.writeRtcUtc(now);
   Serial.printf("[rtc] NTP synced UTC=%ld\n", static_cast<long>(now));
   return true;
+}
+
+void ProfileStore::loadRoster(ProfileRoster& out) {
+  out = ProfileRoster{};
+  for (size_t i = 0; i < kMaxProfiles; ++i) {
+    out.slots[i].id = static_cast<uint8_t>(i);
+  }
+
+  Preferences prefs;
+  if (prefs.begin(kPrefsNamespace, true)) {
+    out.active_id = prefs.getUChar("prof_act", 0);
+    for (size_t i = 0; i < kMaxProfiles; ++i) {
+      char kUsed[12], kName[12];
+      std::snprintf(kUsed, sizeof(kUsed), "prof_u%u", static_cast<unsigned>(i));
+      std::snprintf(kName, sizeof(kName), "prof_n%u", static_cast<unsigned>(i));
+      out.slots[i].used = prefs.getBool(kUsed, i == 0);
+      prefs.getString(kName, out.slots[i].name, sizeof(out.slots[i].name));
+    }
+    prefs.end();
+  }
+
+  // Slot 0 is always present.
+  out.slots[0].used = true;
+  if (out.slots[0].name[0] == '\0') {
+    std::snprintf(out.slots[0].name, sizeof(out.slots[0].name), "Default");
+  }
+  for (size_t i = 1; i < kMaxProfiles; ++i) {
+    if (out.slots[i].used && out.slots[i].name[0] == '\0') {
+      std::snprintf(out.slots[i].name, sizeof(out.slots[i].name), "User %u",
+                    static_cast<unsigned>(i + 1));
+    }
+  }
+  if (out.active_id >= kMaxProfiles || !out.slots[out.active_id].used) {
+    out.active_id = 0;
+  }
+}
+
+void ProfileStore::activeProfileName(uint8_t profileId, char* out, size_t outLen) {
+  if (out == nullptr || outLen == 0) return;
+  ProfileRoster r;
+  loadRoster(r);
+  const uint8_t idx = (profileId < kMaxProfiles && r.slots[profileId].used) ? profileId : 0;
+  std::snprintf(out, outLen, "%s", r.slots[idx].name);
+}
+
+bool ProfileStore::switchProfile(uint8_t slotId, SystemSettings& settings) {
+  ProfileRoster r;
+  loadRoster(r);
+  if (slotId >= kMaxProfiles || !r.slots[slotId].used) {
+    return false;
+  }
+  r.active_id = slotId;
+  saveRosterLocked(r);
+  settings.active_profile_id = slotId;
+  loadProfilePrefs(slotId, settings);
+  Serial.printf("[profile] Switched to slot %u ('%s')\n",
+                static_cast<unsigned>(slotId), r.slots[slotId].name);
+  return true;
+}
+
+bool ProfileStore::createProfile(const char* name, uint8_t& outSlotId) {
+  ProfileRoster r;
+  loadRoster(r);
+  for (size_t i = 1; i < kMaxProfiles; ++i) {
+    if (!r.slots[i].used) {
+      r.slots[i].used = true;
+      if (name != nullptr && name[0] != '\0') {
+        std::strncpy(r.slots[i].name, name, sizeof(r.slots[i].name) - 1);
+        r.slots[i].name[sizeof(r.slots[i].name) - 1] = '\0';
+      } else {
+        std::snprintf(r.slots[i].name, sizeof(r.slots[i].name), "User %u",
+                      static_cast<unsigned>(i + 1));
+      }
+      saveRosterLocked(r);
+
+      // Seed fresh default preferences in pb_u<i>.
+      SystemSettings fresh{};
+      fresh.active_profile_id = static_cast<uint8_t>(i);
+      saveProfilePrefs(fresh);
+
+      outSlotId = static_cast<uint8_t>(i);
+      Serial.printf("[profile] Created slot %u ('%s')\n",
+                    static_cast<unsigned>(i), r.slots[i].name);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ProfileStore::renameProfile(uint8_t slotId, const char* name) {
+  if (slotId >= kMaxProfiles || name == nullptr || name[0] == '\0') {
+    return false;
+  }
+  ProfileRoster r;
+  loadRoster(r);
+  if (!r.slots[slotId].used) {
+    return false;
+  }
+  std::strncpy(r.slots[slotId].name, name, sizeof(r.slots[slotId].name) - 1);
+  r.slots[slotId].name[sizeof(r.slots[slotId].name) - 1] = '\0';
+  saveRosterLocked(r);
+  Serial.printf("[profile] Renamed slot %u -> '%s'\n",
+                static_cast<unsigned>(slotId), r.slots[slotId].name);
+  return true;
+}
+
+bool ProfileStore::deleteProfile(uint8_t slotId, SystemSettings& settings) {
+  if (slotId == 0 || slotId >= kMaxProfiles) {
+    return false;  // Slot 0 cannot be deleted
+  }
+  ProfileRoster r;
+  loadRoster(r);
+  if (!r.slots[slotId].used) {
+    return false;
+  }
+  r.slots[slotId].used    = false;
+  r.slots[slotId].name[0] = '\0';
+  if (r.active_id == slotId) {
+    r.active_id = 0;
+  }
+  saveRosterLocked(r);
+
+  // Clear deleted profile's NVS namespace.
+  char ns[8];
+  profileNamespace(slotId, ns);
+  Preferences up;
+  if (up.begin(ns, false)) {
+    up.clear();
+    up.end();
+  }
+
+  if (settings.active_profile_id == slotId) {
+    settings.active_profile_id = 0;
+    loadProfilePrefs(0, settings);
+  }
+  Serial.printf("[profile] Deleted slot %u\n", static_cast<unsigned>(slotId));
+  return true;
+}
+
+void ProfileStore::mapAppDataPath(uint8_t profileId, const char* path, char* out, size_t outLen) {
+  if (out == nullptr || outLen == 0) return;
+  if (path == nullptr) {
+    out[0] = '\0';
+    return;
+  }
+  if (profileId > 0 &&
+      (std::strcmp(path, "/data") == 0 || std::strncmp(path, "/data/", 6) == 0)) {
+    std::snprintf(out, outLen, "/profiles/u%u%s", static_cast<unsigned>(profileId), path);
+  } else {
+    std::snprintf(out, outLen, "%s", path);
+  }
 }
 
 bool BootGuard::checkCrashLoop() {

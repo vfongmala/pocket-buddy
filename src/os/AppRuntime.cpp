@@ -178,14 +178,25 @@ PbEvent api_poll_event(void) {
   if (ev != LogicalEvent::None) {
     g_app_idle_ms = millis();
     if (ev == LogicalEvent::PowerSleep && g_settings != nullptr) {
-      const PowerAction act = showPowerMenu(*g_board, *g_settings);
+      const PowerMenuResult res = showPowerMenu(*g_board, *g_settings);
       g_app_idle_ms = millis();
-      if (act == PowerAction::Sleep) {
+      if (res.action == PowerAction::Sleep) {
         triggerAppSleep();
-      } else if (act == PowerAction::PowerOff) {
+      } else if (res.action == PowerAction::PowerOff) {
         triggerAppPowerOff();
-      } else if (act == PowerAction::Restart) {
+      } else if (res.action == PowerAction::Restart) {
         triggerAppRestart();
+      } else if (res.action == PowerAction::SwitchProfile) {
+        if (g_sleep_cb != nullptr) {
+          g_sleep_cb(g_sleep_ctx);
+        }
+        SystemSettings tmp = *g_settings;
+        ProfileStore::switchProfile(res.profile_id, tmp);
+        BootGuard::clearLastApp();
+        drawSleepWallpaper(*g_board, SleepWallpaperStyle::Minimal, "Switching profile...");
+        g_board->refresh(true);
+        delay(200);
+        ESP.restart();
       }
       return PB_EVENT_NONE;
     } else if (ev == LogicalEvent::PowerOff) {
@@ -301,16 +312,40 @@ void api_delay_ms(uint32_t ms) {
   delay(ms);
 }
 
+void ensureParentDirsRuntime(const char* fullPath) {
+  if (fullPath == nullptr || fullPath[0] != '/') return;
+  char tmp[160];
+  std::strncpy(tmp, fullPath, sizeof(tmp) - 1);
+  tmp[sizeof(tmp) - 1] = '\0';
+  for (char* p = tmp + 1; *p != '\0'; ++p) {
+    if (*p == '/') {
+      *p = '\0';
+      if (!SD.exists(tmp)) {
+        SD.mkdir(tmp);
+      }
+      *p = '/';
+    }
+  }
+}
+
 PbFileHandle* api_file_open(const char* path, const char* mode) {
   if (g_board == nullptr || !g_board->isSdMounted() || path == nullptr || mode == nullptr) {
     return nullptr;
   }
+  char mapped[160];
+  ProfileStore::mapAppDataPath(g_settings ? g_settings->active_profile_id : 0,
+                               path, mapped, sizeof(mapped));
   g_board->prepareSdSpi();
   const char* sdMode = FILE_READ;
-  if (mode[0] == 'w')      sdMode = FILE_WRITE;
-  else if (mode[0] == 'a') sdMode = FILE_APPEND;
+  if (mode[0] == 'w') {
+    sdMode = FILE_WRITE;
+    ensureParentDirsRuntime(mapped);
+  } else if (mode[0] == 'a') {
+    sdMode = FILE_APPEND;
+    ensureParentDirsRuntime(mapped);
+  }
 
-  File f = SD.open(path, sdMode);
+  File f = SD.open(mapped, sdMode);
   if (!f) {
     return nullptr;
   }
@@ -360,16 +395,23 @@ bool api_file_exists(const char* path) {
   if (g_board == nullptr || !g_board->isSdMounted() || path == nullptr) {
     return false;
   }
+  char mapped[160];
+  ProfileStore::mapAppDataPath(g_settings ? g_settings->active_profile_id : 0,
+                               path, mapped, sizeof(mapped));
   g_board->prepareSdSpi();
-  return SD.exists(path);
+  return SD.exists(mapped);
 }
 
 bool api_mkdir(const char* path) {
   if (g_board == nullptr || !g_board->isSdMounted() || path == nullptr) {
     return false;
   }
+  char mapped[160];
+  ProfileStore::mapAppDataPath(g_settings ? g_settings->active_profile_id : 0,
+                               path, mapped, sizeof(mapped));
   g_board->prepareSdSpi();
-  return SD.mkdir(path);
+  ensureParentDirsRuntime(mapped);
+  return SD.exists(mapped) ? true : SD.mkdir(mapped);
 }
 
 void* api_psram_alloc(size_t bytes) {
@@ -431,8 +473,11 @@ PbDirHandle* api_dir_open(const char* path) {
   if (g_board == nullptr || !g_board->isSdMounted() || path == nullptr) {
     return nullptr;
   }
+  char mapped[160];
+  ProfileStore::mapAppDataPath(g_settings ? g_settings->active_profile_id : 0,
+                               path, mapped, sizeof(mapped));
   g_board->prepareSdSpi();
-  File d = SD.open(path);
+  File d = SD.open(mapped);
   if (!d || !d.isDirectory()) {
     if (d) d.close();
     return nullptr;

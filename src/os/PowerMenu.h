@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "SystemSettings.h"
 #include "board_hal.h"
 
@@ -10,11 +12,17 @@ enum class PowerAction : uint8_t {
   Sleep,
   PowerOff,
   Restart,
+  SwitchProfile,
 };
 
-// Shows a centered Power Menu modal over the current screen (works from both
-// Base OS screens and running external .elf apps). Restores the previous
-// framebuffer cleanly if the user cancels.
-PowerAction showPowerMenu(BoardHal& board, const SystemSettings& settings);
+struct PowerMenuResult {
+  PowerAction action     = PowerAction::Cancel;
+  uint8_t     profile_id = 0;  // Valid when action == PowerAction::SwitchProfile
+};
+
+// Shows a full-screen Power Menu with quick profile switching and power actions.
+// Works from both Base OS screens and running external .elf apps, restoring the
+// previous framebuffer cleanly if the user cancels.
+PowerMenuResult showPowerMenu(BoardHal& board, const SystemSettings& settings);
 
 }  // namespace pocketbuddy

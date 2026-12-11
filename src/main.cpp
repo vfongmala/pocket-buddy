@@ -15,6 +15,7 @@
 #include "os/PowerMenu.h"
 #include "os/SleepScreen.h"
 #include "os/SystemSettings.h"
+#include "os/TouchKeyboard.h"
 #include "os/TtfFontEngine.h"
 #include "version.h"
 
@@ -28,6 +29,8 @@ enum class OsScreen : uint8_t {
   DisplaySettings,
   SleepPowerSettings,
   ClockSettings,
+  ProfileSettings,
+  ProfileDetail,
   WallpaperSettings,
   WallpaperPreview,
   OptionPicker,
@@ -74,6 +77,7 @@ size_t         g_wallpaper_count = 0;
 PickerKind     g_picker_kind   = PickerKind::LauncherMode;
 OsScreen       g_picker_return_screen = OsScreen::Settings;
 size_t         g_picker_return_idx    = 0;
+uint8_t        g_profile_detail_id    = 0;
 
 void clearHitBoxes() {
   g_hit_box_count = 0;
@@ -393,7 +397,17 @@ void drawLauncher(BoardHal& board) {
 
   clearHitBoxes();
   board.clearBuffer();
-  drawHeader(board, "pocket-buddy");
+  {
+    ProfileRoster roster;
+    ProfileStore::loadRoster(roster);
+    if (roster.activeCount() > 1) {
+      char hdr[32];
+      ProfileStore::activeProfileName(g_settings.active_profile_id, hdr, sizeof(hdr));
+      drawHeader(board, hdr);
+    } else {
+      drawHeader(board, "pocket-buddy");
+    }
+  }
 
   int16_t y = 66;
 
@@ -561,7 +575,7 @@ void drawLauncher(BoardHal& board) {
 
 // --- Settings Screen (Grouped) ---
 
-constexpr size_t kSettingsItemCount      = 7;
+constexpr size_t kSettingsItemCount      = 8;
 constexpr size_t kDisplayItemCount       = 3;
 constexpr size_t kSleepPowerItemCount    = 3;
 
@@ -570,7 +584,7 @@ void drawSettings(BoardHal& board) {
   board.clearBuffer();
   drawHeader(board, "Settings");
 
-  int16_t y = 80;
+  int16_t y = 76;
   const int16_t step = uiRowStep();
 
   drawRow(board, y, "Display & UI", ">", g_selected_idx == 0, 0);
@@ -582,17 +596,20 @@ void drawSettings(BoardHal& board) {
   drawRow(board, y, "Date & Time", ">", g_selected_idx == 2, 2);
   y += step;
 
-  drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == 3, 3);
+  drawRow(board, y, "Profiles", ">", g_selected_idx == 3, 3);
+  y += step;
+
+  drawRow(board, y, "Connect (Wi-Fi)", ">", g_selected_idx == 4, 4);
   y += step;
 
   drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
-          g_selected_idx == 4, 4);
+          g_selected_idx == 5, 5);
   y += step;
 
-  drawRow(board, y, "Device Info", ">", g_selected_idx == 5, 5);
+  drawRow(board, y, "Device Info", ">", g_selected_idx == 6, 6);
   y += step;
 
-  drawRow(board, y, "Back", "<", g_selected_idx == 6, 6);
+  drawRow(board, y, "Back", "<", g_selected_idx == 7, 7);
 
   drawFooter(board, "Tap / OK: open", "Swipe right / Hold UP: back");
 }
@@ -1197,12 +1214,107 @@ void drawOptionPicker(BoardHal& board) {
   }
 }
 
+// --- Profiles Screens ---
+
+size_t profileListSlotIds(uint8_t outIds[kMaxProfiles]) {
+  ProfileRoster r;
+  ProfileStore::loadRoster(r);
+  size_t n = 0;
+  for (size_t i = 0; i < kMaxProfiles; ++i) {
+    if (r.slots[i].used) {
+      outIds[n++] = r.slots[i].id;
+    }
+  }
+  return n;
+}
+
+size_t profileSettingsItemCount() {
+  uint8_t ids[kMaxProfiles];
+  const size_t n = profileListSlotIds(ids);
+  const size_t addRow = (n < kMaxProfiles) ? 1 : 0;
+  return n + addRow + 1;  // profiles + optional "+ Add Profile" + Back
+}
+
+void drawProfileSettings(BoardHal& board) {
+  ProfileRoster r;
+  ProfileStore::loadRoster(r);
+  uint8_t ids[kMaxProfiles];
+  const size_t n = profileListSlotIds(ids);
+  const bool canAdd = (n < kMaxProfiles);
+
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, "Profiles");
+
+  int16_t y = 80;
+  const int16_t step = uiRowStep();
+
+  for (size_t i = 0; i < n; ++i) {
+    const UserProfile& p = r.slots[ids[i]];
+    const bool isActive = (p.id == r.active_id);
+    drawRow(board, y, p.name, isActive ? "Active" : ">", g_selected_idx == i, i);
+    y += step;
+  }
+
+  size_t curIdx = n;
+  if (canAdd) {
+    y += 8;
+    drawRow(board, y, "+ Add Profile", "", g_selected_idx == curIdx, curIdx);
+    y += step;
+    ++curIdx;
+  }
+
+  y += 8;
+  drawRow(board, y, "Back", "<", g_selected_idx == curIdx, curIdx);
+
+  drawFooter(board, "Tap profile to switch/edit", "Swipe right / Hold UP: back");
+}
+
+size_t profileDetailItemCount() {
+  // Slot 0 cannot be deleted: Switch, Rename, Back (3); others: Switch, Rename, Delete, Back (4).
+  return (g_profile_detail_id == 0) ? 3 : 4;
+}
+
+void drawProfileDetail(BoardHal& board) {
+  ProfileRoster r;
+  ProfileStore::loadRoster(r);
+  const UserProfile& p = r.slots[g_profile_detail_id % kMaxProfiles];
+  const bool isActive = (p.id == r.active_id);
+
+  clearHitBoxes();
+  board.clearBuffer();
+  drawHeader(board, p.name);
+
+  int16_t y = 84;
+  const int16_t step = uiRowStep();
+
+  drawRow(board, y, isActive ? "Active Profile" : "Switch to Profile",
+          isActive ? "*" : ">", g_selected_idx == 0, 0);
+  y += step;
+
+  drawRow(board, y, "Rename", ">", g_selected_idx == 1, 1);
+  y += step;
+
+  size_t backIdx = 2;
+  if (g_profile_detail_id > 0) {
+    drawRow(board, y, "Delete Profile", "!", g_selected_idx == 2, 2);
+    y += step;
+    backIdx = 3;
+  }
+
+  drawRow(board, y, "Back", "<", g_selected_idx == backIdx, backIdx);
+
+  drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
+}
+
 void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
   switch (g_screen) {
     case OsScreen::Settings:           drawSettings(board);           break;
     case OsScreen::DisplaySettings:    drawDisplaySettings(board);    break;
     case OsScreen::SleepPowerSettings: drawSleepPowerSettings(board); break;
     case OsScreen::ClockSettings:      drawClockSettings(board);      break;
+    case OsScreen::ProfileSettings:    drawProfileSettings(board);    break;
+    case OsScreen::ProfileDetail:      drawProfileDetail(board);      break;
     case OsScreen::WallpaperSettings:  drawWallpaperSettings(board);  break;
     case OsScreen::OptionPicker:       drawOptionPicker(board);       break;
     case OsScreen::WallpaperPreview:
@@ -1262,13 +1374,20 @@ void launchAppAndReturn(BoardHal& board, const AppEntry& app, PbWakeReason wakeR
 
 void handleEvent(BoardHal& board, LogicalEvent ev) {
   if (ev == LogicalEvent::PowerSleep) {
-    const PowerAction act = showPowerMenu(board, g_settings);
-    if (act == PowerAction::Sleep) {
+    const PowerMenuResult res = showPowerMenu(board, g_settings);
+    if (res.action == PowerAction::Sleep) {
       enterBaseOsSleep(board);
-    } else if (act == PowerAction::PowerOff) {
+    } else if (res.action == PowerAction::PowerOff) {
       enterBaseOsPowerOff(board);
-    } else if (act == PowerAction::Restart) {
+    } else if (res.action == PowerAction::Restart) {
       enterBaseOsRestart(board);
+    } else if (res.action == PowerAction::SwitchProfile) {
+      if (ProfileStore::switchProfile(res.profile_id, g_settings)) {
+        AppRuntime::syncSettings(g_settings);
+        g_screen = OsScreen::Launcher;
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      }
     }
     return;
   }
@@ -1332,23 +1451,28 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           forceFull = true;
           break;
         case 3:
-          ConnectMode::run(board, g_settings, g_registry);
-          g_screen = OsScreen::Settings;
-          g_selected_idx = 3;
-          g_last_act_ms = millis();
+          g_screen = OsScreen::ProfileSettings;
+          g_selected_idx = 0;
           forceFull = true;
           break;
         case 4:
+          ConnectMode::run(board, g_settings, g_registry);
+          g_screen = OsScreen::Settings;
+          g_selected_idx = 4;
+          g_last_act_ms = millis();
+          forceFull = true;
+          break;
+        case 5:
           if (!board.isSdMounted()) {
             board.mountSd();
           }
           g_registry.scan(board);
           break;
-        case 5:
+        case 6:
           g_screen = OsScreen::DeviceInfo;
           forceFull = true;
           break;
-        case 6:
+        case 7:
           g_screen = OsScreen::Launcher;
           g_selected_idx = g_registry.count();
           forceFull = true;
@@ -1541,10 +1665,99 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
     return;
   }
 
+  if (g_screen == OsScreen::ProfileSettings) {
+    uint8_t ids[kMaxProfiles];
+    const size_t n = profileListSlotIds(ids);
+    const bool canAdd = (n < kMaxProfiles);
+    const size_t total = profileSettingsItemCount();
+    const size_t addIdx = canAdd ? n : SIZE_MAX;
+    const size_t backIdx = total - 1;
+
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (total - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % total;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::Settings;
+      g_selected_idx = 3;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      if (g_selected_idx < n) {
+        g_profile_detail_id = ids[g_selected_idx];
+        g_screen = OsScreen::ProfileDetail;
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      } else if (g_selected_idx == addIdx) {
+        char nameBuf[21] = {};
+        if (showTouchKeyboard(board, "New Profile Name", "", nameBuf, sizeof(nameBuf))) {
+          uint8_t newId = 0;
+          if (ProfileStore::createProfile(nameBuf, newId)) {
+            ProfileStore::switchProfile(newId, g_settings);
+            AppRuntime::syncSettings(g_settings);
+          }
+        }
+        g_screen = OsScreen::ProfileSettings;
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      } else if (g_selected_idx == backIdx) {
+        g_screen = OsScreen::Settings;
+        g_selected_idx = 3;
+        renderCurrentScreen(board, true);
+      }
+    }
+    return;
+  }
+
+  if (g_screen == OsScreen::ProfileDetail) {
+    const size_t total = profileDetailItemCount();
+    const size_t backIdx = total - 1;
+    if (ev == LogicalEvent::Up) {
+      g_selected_idx = (g_selected_idx == 0) ? (total - 1) : (g_selected_idx - 1);
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Down) {
+      g_selected_idx = (g_selected_idx + 1) % total;
+      renderCurrentScreen(board);
+    } else if (ev == LogicalEvent::Back) {
+      g_screen = OsScreen::ProfileSettings;
+      g_selected_idx = 0;
+      renderCurrentScreen(board, true);
+    } else if (ev == LogicalEvent::Confirm) {
+      if (g_selected_idx == 0) {
+        if (ProfileStore::switchProfile(g_profile_detail_id, g_settings)) {
+          AppRuntime::syncSettings(g_settings);
+        }
+        g_screen = OsScreen::ProfileSettings;
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      } else if (g_selected_idx == 1) {
+        char curName[21] = {};
+        ProfileStore::activeProfileName(g_profile_detail_id, curName, sizeof(curName));
+        char newName[21] = {};
+        if (showTouchKeyboard(board, "Rename Profile", curName, newName, sizeof(newName))) {
+          ProfileStore::renameProfile(g_profile_detail_id, newName);
+        }
+        renderCurrentScreen(board, true);
+      } else if (g_profile_detail_id > 0 && g_selected_idx == 2) {
+        ProfileStore::deleteProfile(g_profile_detail_id, g_settings);
+        AppRuntime::syncSettings(g_settings);
+        g_screen = OsScreen::ProfileSettings;
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      } else if (g_selected_idx == backIdx) {
+        g_screen = OsScreen::ProfileSettings;
+        g_selected_idx = 0;
+        renderCurrentScreen(board, true);
+      }
+    }
+    return;
+  }
+
   if (g_screen == OsScreen::DeviceInfo) {
     if (ev == LogicalEvent::Confirm || ev == LogicalEvent::Back) {
       g_screen = OsScreen::Settings;
-      g_selected_idx = 5;
+      g_selected_idx = 6;
       renderCurrentScreen(board, true);
     }
   }
