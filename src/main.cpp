@@ -156,6 +156,23 @@ int16_t uiLineStep() {
   }
 }
 
+void drawWifiStatusIcon(Adafruit_GFX& gfx, int16_t cx, int16_t cy, uint16_t color) {
+  gfx.fillCircle(cx, cy, 2, color);
+  static constexpr int16_t kRadii[3] = {6, 10, 14};
+  for (int16_t r : kRadii) {
+    const int16_t halfSpan = static_cast<int16_t>((r * 72) / 100);
+    for (int16_t dx = -halfSpan; dx <= halfSpan; ++dx) {
+      const int32_t v = static_cast<int32_t>(r) * r - static_cast<int32_t>(dx) * dx;
+      int16_t dy = r;
+      while (dy > 0 && static_cast<int32_t>(dy) * dy > v) {
+        --dy;
+      }
+      gfx.drawPixel(cx + dx, cy - dy, color);
+      gfx.drawPixel(cx + dx, cy - dy - 1, color);
+    }
+  }
+}
+
 void drawHeader(BoardHal& board, const char* title) {
   Adafruit_GFX& gfx = board.gfx();
   const int16_t w = static_cast<int16_t>(board.screenWidth());
@@ -194,7 +211,11 @@ void drawHeader(BoardHal& board, const char* title) {
   int16_t x1 = 0, y1 = 0;
   uint16_t tw = 0, th = 0;
   gfx.getTextBounds(right, 0, 0, &x1, &y1, &tw, &th);
-  gfx.setCursor(w - static_cast<int16_t>(tw) - 16, 18);
+  const int16_t rightX = w - static_cast<int16_t>(tw) - 16;
+  if (WiFi.status() == WL_CONNECTED) {
+    drawWifiStatusIcon(gfx, rightX - 20, 33, kColorWhite);
+  }
+  gfx.setCursor(rightX, 18);
   gfx.print(right);
   gfx.setTextColor(kColorBlack);
 }
@@ -773,11 +794,13 @@ void syncClockFromWifi(BoardHal& board) {
   board.refresh(false);
 
   bool ok = false;
-  if (SettingsStore::connectBestSavedWifi(g_settings, 10000u)) {
+  if (WiFi.status() == WL_CONNECTED || SettingsStore::connectBestSavedWifi(g_settings, 10000u)) {
     ok = SettingsStore::syncTimeViaNtp(board, g_settings, 6000);
   }
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
+  if (!g_settings.keep_wifi_on) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
 
   setNotice(ok ? "Synced!" : "Sync failed");
 }
@@ -1333,7 +1356,7 @@ void drawProfileDetail(BoardHal& board) {
 
 // --- Wi-Fi Screens ---
 
-constexpr size_t kWifiSettingsItemCount = 4;
+constexpr size_t kWifiSettingsItemCount = 5;
 
 void drawWifiSettings(BoardHal& board) {
   Adafruit_GFX& gfx = board.gfx();
@@ -1348,7 +1371,11 @@ void drawWifiSettings(BoardHal& board) {
   gfx.setTextColor(kColorBlack);
   gfx.setTextSize(2);
   gfx.setCursor(28, y + 12);
-  if (g_settings.saved_wifi_count == 0) {
+  if (WiFi.status() == WL_CONNECTED) {
+    char cbuf[48];
+    std::snprintf(cbuf, sizeof(cbuf), "Connected: %.24s", WiFi.SSID().c_str());
+    gfx.print(cbuf);
+  } else if (g_settings.saved_wifi_count == 0) {
     gfx.print("Saved: (none)");
   } else if (g_settings.saved_wifi_count == 1) {
     gfx.print("Saved: ");
@@ -1367,8 +1394,10 @@ void drawWifiSettings(BoardHal& board) {
 
   y += drawRow(board, y, "Scan Networks", ">", g_selected_idx == 0, 0) + kRowGap;
   y += drawRow(board, y, "Saved Networks", ">", g_selected_idx == 1, 1) + kRowGap;
-  y += drawRow(board, y, "Connect Mode (Web UI)", ">", g_selected_idx == 2, 2) + kRowGap;
-  drawRow(board, y, "Back", "<", g_selected_idx == 3, 3);
+  y += drawRow(board, y, "Keep Wi-Fi On", g_settings.keep_wifi_on ? "ON" : "OFF",
+               g_selected_idx == 2, 2) + kRowGap;
+  y += drawRow(board, y, "Connect Mode (Web UI)", ">", g_selected_idx == 3, 3) + kRowGap;
+  drawRow(board, y, "Back", "<", g_selected_idx == 4, 4);
 
   drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
 }
@@ -1647,8 +1676,10 @@ void connectAndSaveWifi(BoardHal& board, const char* ssid, const char* pass) {
     setNotice("Connect failed (check password)");
   }
 
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
+  if (!g_settings.keep_wifi_on) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
 }
 
 bool showConfirmDialog(BoardHal& board, const char* title,
@@ -1785,6 +1816,10 @@ void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
 
 void enterBaseOsSleep(BoardHal& board) {
   BootGuard::clearLastApp();
+  if (WiFi.getMode() != WIFI_OFF) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
   drawSleepWallpaper(board, g_settings.sleep_wallpaper,
                      nullptr, g_settings.sleep_wallpaper_file);
   board.refresh(true);
@@ -1795,6 +1830,10 @@ void enterBaseOsSleep(BoardHal& board) {
 
 void enterBaseOsPowerOff(BoardHal& board) {
   BootGuard::clearLastApp();
+  if (WiFi.getMode() != WIFI_OFF) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
   drawSleepWallpaper(board, SleepWallpaperStyle::Minimal, "Powered Off - Hold OK to boot");
   board.refresh(true);
   Serial.println("[os] Powering off");
@@ -1827,8 +1866,13 @@ void launchAppAndReturn(BoardHal& board, const AppEntry& app, PbWakeReason wakeR
 
 void handleEvent(BoardHal& board, LogicalEvent ev) {
   if (ev == LogicalEvent::PowerSleep) {
-    const PowerMenuResult res = showPowerMenu(board, g_settings);
-    if (res.action == PowerAction::Sleep) {
+    const PowerMenuResult res =
+        showPowerMenu(board, g_settings, g_screen != OsScreen::Launcher);
+    if (res.action == PowerAction::GoToLauncher) {
+      g_screen = OsScreen::Launcher;
+      g_selected_idx = 0;
+      renderCurrentScreen(board, true);
+    } else if (res.action == PowerAction::Sleep) {
       enterBaseOsSleep(board);
     } else if (res.action == PowerAction::PowerOff) {
       enterBaseOsPowerOff(board);
@@ -2239,13 +2283,37 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           renderCurrentScreen(board, true);
           break;
         case 2:
-          ConnectMode::run(board, g_settings, g_registry);
-          g_screen = OsScreen::WifiSettings;
-          g_selected_idx = 2;
-          g_last_act_ms = millis();
+          g_settings.keep_wifi_on = !g_settings.keep_wifi_on;
+          SettingsStore::save(g_settings);
+          AppRuntime::syncSettings(g_settings);
+          if (g_settings.keep_wifi_on) {
+            if (g_settings.saved_wifi_count > 0 && WiFi.status() != WL_CONNECTED) {
+              setNotice("Connecting Wi-Fi...");
+              renderCurrentScreen(board, false);
+              if (SettingsStore::connectBestSavedWifi(g_settings, 10000u)) {
+                char msg[64];
+                std::snprintf(msg, sizeof(msg), "Connected: %s", WiFi.localIP().toString().c_str());
+                setNotice(msg);
+              } else {
+                WiFi.mode(WIFI_OFF);
+                setNotice("Will connect when in range");
+              }
+            }
+          } else if (WiFi.getMode() != WIFI_OFF) {
+            WiFi.disconnect(true);
+            WiFi.mode(WIFI_OFF);
+            setNotice("Wi-Fi disconnected");
+          }
           renderCurrentScreen(board, true);
           break;
         case 3:
+          ConnectMode::run(board, g_settings, g_registry);
+          g_screen = OsScreen::WifiSettings;
+          g_selected_idx = 3;
+          g_last_act_ms = millis();
+          renderCurrentScreen(board, true);
+          break;
+        case 4:
           g_screen = OsScreen::Settings;
           g_selected_idx = 4;
           renderCurrentScreen(board, true);
@@ -2519,6 +2587,12 @@ void setup() {
 
   AppRuntime::init(board, g_settings, g_font_engine);
 
+  // If Keep Wi-Fi On is enabled, kick off a non-blocking reconnect to the last saved network.
+  if (g_settings.keep_wifi_on && g_settings.saved_wifi_count > 0) {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(g_settings.saved_wifi[0].ssid, g_settings.saved_wifi[0].pass);
+  }
+
   // Auto-resume the last active app after deep sleep (protected by BootGuard).
   if (!hadCrashLoop && board.wakeReason() == WakeReason::ButtonWake) {
     const AppEntry* resumeApp = g_registry.findById(BootGuard::lastAppId());
@@ -2541,6 +2615,13 @@ void setup() {
 
 void loop() {
   BoardHal& board = getBoard();
+
+  static bool s_lastWifiConnected = false;
+  const bool nowWifiConnected = (WiFi.status() == WL_CONNECTED);
+  if (nowWifiConnected != s_lastWifiConnected) {
+    s_lastWifiConnected = nowWifiConnected;
+    renderCurrentScreen(board, false);
+  }
 
   bool xferRefresh = false;
   if (SerialTransfer::poll(board, g_registry, xferRefresh)) {
@@ -2589,7 +2670,7 @@ void loop() {
     }
   }
 
-  if ((millis() - g_last_act_ms) >= kActivePollWindowMs) {
+  if ((millis() - g_last_act_ms) >= kActivePollWindowMs && WiFi.getMode() == WIFI_OFF) {
     board.enterLightSleep(500);
     const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     if (cause == ESP_SLEEP_WAKEUP_GPIO || cause == ESP_SLEEP_WAKEUP_UART) {
@@ -2597,6 +2678,6 @@ void loop() {
       g_last_act_ms = millis();
     }
   } else {
-    delay(10);
+    delay(15);
   }
 }

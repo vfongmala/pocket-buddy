@@ -61,6 +61,7 @@ struct SystemSettings {
   char                wifi_pass[65]            = {};
   SavedWifi           saved_wifi[kMaxSavedWifi];
   uint8_t             saved_wifi_count         = 0;
+  bool                keep_wifi_on             = false;
   int16_t             tz_offset_min            = 0;    // Minutes from UTC (e.g. +660 = UTC+11:00)
   bool                use_24h_clock            = true;
   uint8_t             active_profile_id        = 0;    // Active profile slot (0..3)
