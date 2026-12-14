@@ -69,6 +69,10 @@ void triggerAppSleep() {
   if (g_sleep_cb != nullptr) {
     g_sleep_cb(g_sleep_ctx);
   }
+  if (WiFi.getMode() != WIFI_OFF) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
   drawSleepWallpaper(*g_board, g_settings->sleep_wallpaper,
                      nullptr, g_settings->sleep_wallpaper_file);
   g_board->refresh(true);
@@ -84,6 +88,10 @@ void triggerAppPowerOff() {
   BootGuard::clearLastApp();
   if (g_sleep_cb != nullptr) {
     g_sleep_cb(g_sleep_ctx);
+  }
+  if (WiFi.getMode() != WIFI_OFF) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
   }
   drawSleepWallpaper(*g_board, SleepWallpaperStyle::Minimal, "Powered Off - Hold OK to boot");
   g_board->refresh(true);
@@ -178,9 +186,18 @@ PbEvent api_poll_event(void) {
   if (ev != LogicalEvent::None) {
     g_app_idle_ms = millis();
     if (ev == LogicalEvent::PowerSleep && g_settings != nullptr) {
-      const PowerMenuResult res = showPowerMenu(*g_board, *g_settings);
+      const PowerMenuResult res = showPowerMenu(*g_board, *g_settings, true);
       g_app_idle_ms = millis();
-      if (res.action == PowerAction::Sleep) {
+      if (res.action == PowerAction::GoToLauncher) {
+        if (g_sleep_cb != nullptr) {
+          g_sleep_cb(g_sleep_ctx);
+        }
+        BootGuard::clearLastApp();
+        drawSleepWallpaper(*g_board, SleepWallpaperStyle::Minimal, "Returning to Launcher...");
+        g_board->refresh(true);
+        delay(150);
+        ESP.restart();
+      } else if (res.action == PowerAction::Sleep) {
         triggerAppSleep();
       } else if (res.action == PowerAction::PowerOff) {
         triggerAppPowerOff();
@@ -288,7 +305,8 @@ PbEvent api_wait_event(uint32_t timeout_ms) {
     }
 
     // Stay in fast 10ms active polling right after entering wait_event or waking on GPIO.
-    if (static_cast<int32_t>(now - activeUntil) >= 0) {
+    // Skip manual light sleep while Wi-Fi is kept on (ESP32 modem-sleep handles idle power).
+    if (static_cast<int32_t>(now - activeUntil) >= 0 && WiFi.getMode() == WIFI_OFF) {
       uint32_t sleepSlice = 500;
       if (timeout_ms > 0 && (timeout_ms - elapsed) < sleepSlice) {
         sleepSlice = timeout_ms - elapsed;
@@ -299,7 +317,7 @@ PbEvent api_wait_event(uint32_t timeout_ms) {
         activeUntil   = g_app_idle_ms + 1500u;
       }
     } else {
-      delay(10);
+      delay(15);
     }
   }
 }
@@ -786,6 +804,9 @@ bool api_net_connect_wifi(uint32_t timeout_ms) {
 }
 
 void api_net_disconnect_wifi(void) {
+  if (g_settings != nullptr && g_settings->keep_wifi_on && WiFi.status() == WL_CONNECTED) {
+    return;
+  }
   if (WiFi.getMode() != WIFI_OFF) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);

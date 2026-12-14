@@ -9,26 +9,38 @@ namespace pocketbuddy {
 
 namespace {
 
-constexpr size_t  kPowerItemCount = 4;
-constexpr int16_t kRowH           = 50;
-constexpr int16_t kRowGap         = 10;
+constexpr size_t  kMaxPowerItems  = 5;
+constexpr int16_t kRowH           = 46;
+constexpr int16_t kRowGap         = 8;
 
 struct MenuEntry {
+  int16_t     x;
   int16_t     y;
+  int16_t     w;
   int16_t     h;
   PowerAction action;
   uint8_t     profileId;
 };
 
+void drawHomeIcon(Adafruit_GFX& gfx, int16_t x, int16_t y, uint16_t color) {
+  // 18x18 house icon: peaked roof + walls + door
+  gfx.drawTriangle(x + 9, y, x, y + 8, x + 18, y + 8, color);
+  gfx.drawTriangle(x + 9, y + 1, x + 1, y + 8, x + 17, y + 8, color);
+  gfx.drawRect(x + 3, y + 8, 13, 10, color);
+  gfx.drawRect(x + 4, y + 9, 11, 8, color);
+  gfx.fillRect(x + 8, y + 12, 3, 6, color);
+}
+
 void drawFullPowerMenu(BoardHal& board,
                        const SystemSettings& settings,
                        const ProfileRoster& roster,
+                       bool showGoToLauncher,
                        size_t selected,
                        MenuEntry* entries,
                        size_t& entryCount) {
-  static constexpr const char* kPowerLabels[kPowerItemCount]  = {"Sleep", "Power Off", "Restart", "Cancel"};
-  static constexpr const char* kPowerDetails[kPowerItemCount] = {"Deep sleep", "Shut down", "Reboot", "Return"};
-  static constexpr PowerAction kPowerActions[kPowerItemCount] = {
+  static constexpr const char* kPowerLabels[4]  = {"Sleep", "Power Off", "Restart", "Cancel"};
+  static constexpr const char* kPowerDetails[4] = {"Deep sleep", "Shut down", "Reboot", "Return"};
+  static constexpr PowerAction kPowerActions[4] = {
       PowerAction::Sleep, PowerAction::PowerOff, PowerAction::Restart, PowerAction::Cancel};
 
   Adafruit_GFX& gfx = board.gfx();
@@ -164,7 +176,7 @@ void drawFullPowerMenu(BoardHal& board,
     const int16_t rh =
         drawItemRow(y, roster.slots[i].name, isActive ? "Active" : "Switch", selected == idx);
     entries[entryCount++] = MenuEntry{
-        y, rh,
+        16, y, static_cast<int16_t>(w - 32), rh,
         isActive ? PowerAction::Cancel : PowerAction::SwitchProfile,
         roster.slots[i].id,
     };
@@ -179,15 +191,43 @@ void drawFullPowerMenu(BoardHal& board,
   gfx.print("POWER");
   y += 28;
 
-  for (size_t i = 0; i < kPowerItemCount; ++i) {
+  for (size_t i = 0; i < 4; ++i) {
     const size_t idx = entryCount;
     const int16_t rh = drawItemRow(y, kPowerLabels[i], kPowerDetails[i], selected == idx);
-    entries[entryCount++] = MenuEntry{y, rh, kPowerActions[i], 0};
+    entries[entryCount++] = MenuEntry{
+        16, y, static_cast<int16_t>(w - 32), rh, kPowerActions[i], 0};
     y += rh + kRowGap;
   }
 
   // Footer
   const int16_t footerY = h - 72;
+
+  // Dedicated Home button separated at the bottom of the power screen.
+  if (showGoToLauncher) {
+    const size_t idx = entryCount;
+    const bool sel = (selected == idx);
+    const int16_t btnW = 220;
+    const int16_t btnH = 50;
+    const int16_t btnX = (w - btnW) / 2;
+    const int16_t btnY = footerY - btnH - 16;
+
+    gfx.drawRect(btnX, btnY, btnW, btnH, kColorBlack);
+    if (sel) {
+      gfx.drawRect(btnX + 2, btnY + 2, btnW - 4, btnH - 4, kColorBlack);
+      gfx.drawRect(btnX + 3, btnY + 3, btnW - 6, btnH - 6, kColorBlack);
+    }
+
+    const int16_t contentW = 18 + 12 + 48;  // icon + gap + "Home" (4 chars * 12px)
+    const int16_t contentX = btnX + (btnW - contentW) / 2;
+    drawHomeIcon(gfx, contentX, btnY + (btnH - 18) / 2, kColorBlack);
+    gfx.setTextSize(2);
+    gfx.setTextColor(kColorBlack);
+    gfx.setCursor(contentX + 30, btnY + (btnH - 16) / 2);
+    gfx.print("Home");
+
+    entries[entryCount++] = MenuEntry{btnX, btnY, btnW, btnH, PowerAction::GoToLauncher, 0};
+  }
+
   gfx.drawFastHLine(16, footerY, w - 32, kColorBlack);
   gfx.setTextSize(2);
   gfx.setCursor(16, footerY + 12);
@@ -198,7 +238,8 @@ void drawFullPowerMenu(BoardHal& board,
 
 }  // namespace
 
-PowerMenuResult showPowerMenu(BoardHal& board, const SystemSettings& settings) {
+PowerMenuResult showPowerMenu(BoardHal& board, const SystemSettings& settings,
+                              bool showGoToLauncher) {
   // Snapshot the underlying framebuffer so Cancel restores any screen/app cleanly.
   const size_t fbSize = board.framebufferSize();
   uint8_t* snapshot = nullptr;
@@ -214,12 +255,12 @@ PowerMenuResult showPowerMenu(BoardHal& board, const SystemSettings& settings) {
   ProfileRoster roster;
   ProfileStore::loadRoster(roster);
 
-  MenuEntry entries[kMaxProfiles + kPowerItemCount];
+  MenuEntry entries[kMaxProfiles + kMaxPowerItems];
   size_t entryCount = 0;
-  // Default selection to "Sleep" (first item after profiles)
+  // Default selection to first POWER action ("Go to Launcher" if shown, else "Sleep").
   size_t selected = roster.activeCount();
 
-  drawFullPowerMenu(board, settings, roster, selected, entries, entryCount);
+  drawFullPowerMenu(board, settings, roster, showGoToLauncher, selected, entries, entryCount);
   board.refresh(true);
 
   PowerMenuResult result{};
@@ -232,11 +273,11 @@ PowerMenuResult showPowerMenu(BoardHal& board, const SystemSettings& settings) {
       break;
     } else if (ev == LogicalEvent::Up) {
       selected = (selected == 0) ? (entryCount - 1) : (selected - 1);
-      drawFullPowerMenu(board, settings, roster, selected, entries, entryCount);
+      drawFullPowerMenu(board, settings, roster, showGoToLauncher, selected, entries, entryCount);
       board.refresh(false);
     } else if (ev == LogicalEvent::Down) {
       selected = (selected + 1) % entryCount;
-      drawFullPowerMenu(board, settings, roster, selected, entries, entryCount);
+      drawFullPowerMenu(board, settings, roster, showGoToLauncher, selected, entries, entryCount);
       board.refresh(false);
     } else if (ev == LogicalEvent::Back) {
       result.action = PowerAction::Cancel;
@@ -256,7 +297,8 @@ PowerMenuResult showPowerMenu(BoardHal& board, const SystemSettings& settings) {
       if (tev.gesture == TouchGesture::Tap) {
         bool matched = false;
         for (size_t i = 0; i < entryCount; ++i) {
-          if (tev.y >= entries[i].y && tev.y <= entries[i].y + entries[i].h) {
+          if (tev.x >= entries[i].x && tev.x <= entries[i].x + entries[i].w &&
+              tev.y >= entries[i].y && tev.y <= entries[i].y + entries[i].h) {
             result.action     = entries[i].action;
             result.profile_id = entries[i].profileId;
             matched = true;
