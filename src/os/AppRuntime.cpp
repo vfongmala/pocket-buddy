@@ -573,6 +573,11 @@ bool api_zip_extract_to_mem(PbZipHandle* zip, size_t idx, uint8_t** out_buf, siz
   return zip->zip.extractToMemory(idx, out_buf, out_len);
 }
 
+uint32_t api_zip_entry_size(PbZipHandle* zip, size_t idx) {
+  if (zip == nullptr || idx >= zip->zip.entryCount()) return 0;
+  return zip->zip.entry(idx).uncompressed_size;
+}
+
 // --- HostApi v2: PbUiApi (TTF typography, dithered images & chrome) ---
 
 void api_ui_draw_text_px(int16_t x, int16_t y, const char* utf8, uint16_t px_height, PbColor color) {
@@ -1126,6 +1131,7 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
   g_zip_api.entry_name     = api_zip_entry_name;
   g_zip_api.find_entry     = api_zip_find_entry;
   g_zip_api.extract_to_mem = api_zip_extract_to_mem;
+  g_zip_api.entry_size     = api_zip_entry_size;
 
   g_net_api = PbNetApi{};
   g_net_api.connect_wifi          = api_net_connect_wifi;

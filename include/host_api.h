@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// Pocket Buddy HostApi (v5 — backwards-compatible with Core v1..v4)
+// Pocket Buddy HostApi (v6 — backwards-compatible with Core v1..v5)
 //
 // Stable, plain-C ABI boundary between the Base OS (flash) and dynamically
 // loaded external .elf apps on microSD (/apps/<app-id>/bin/<arch>.elf).
@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define PB_HOST_API_VERSION 5u
+#define PB_HOST_API_VERSION 6u
 
 // Hardware capability flags (matches BoardCapabilities).
 #define PB_CAP_SD            (1u << 0)
@@ -148,6 +148,8 @@ typedef struct PbZipApi {
   int          (*find_entry)(PbZipHandle* zip, const char* name);
   // Allocates uncompressed bytes in PSRAM (NUL-terminated); caller frees via host->psram_free().
   bool         (*extract_to_mem)(PbZipHandle* zip, size_t idx, uint8_t** out_buf, size_t* out_len);
+  // Returns uncompressed byte size of entry idx (appended in v6).
+  uint32_t     (*entry_size)(PbZipHandle* zip, size_t idx);
 } PbZipApi;
 
 // --- Extension Sub-Table: On-Demand Wi-Fi, HTTP/HTTPS & Hashing (v3) ---
