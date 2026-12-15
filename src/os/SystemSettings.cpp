@@ -149,6 +149,7 @@ void SettingsStore::load(SystemSettings& out) {
       std::strncpy(out.wifi_pass, out.saved_wifi[0].pass, sizeof(out.wifi_pass) - 1);
     }
     out.keep_wifi_on  = prefs.getBool("wf_keep", out.keep_wifi_on);
+    out.ble_enabled   = prefs.getBool("ble_on", out.ble_enabled);
     out.tz_offset_min = prefs.getShort("tz_min", out.tz_offset_min);
     out.use_24h_clock = prefs.getBool("clk_24h", out.use_24h_clock);
     prefs.end();
@@ -180,6 +181,7 @@ void SettingsStore::save(const SystemSettings& s) {
       }
     }
     prefs.putBool("wf_keep", s.keep_wifi_on);
+    prefs.putBool("ble_on", s.ble_enabled);
     prefs.putShort("tz_min", s.tz_offset_min);
     prefs.putBool("clk_24h", s.use_24h_clock);
     prefs.putUChar("prof_act", s.active_profile_id);

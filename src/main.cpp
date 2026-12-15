@@ -11,6 +11,7 @@
 #include "os/AppInstaller.h"
 #include "os/AppRegistry.h"
 #include "os/AppRuntime.h"
+#include "os/BleService.h"
 #include "os/ConnectMode.h"
 #include "os/OtaUpdater.h"
 #include "os/PowerMenu.h"
@@ -212,8 +213,15 @@ void drawHeader(BoardHal& board, const char* title) {
   uint16_t tw = 0, th = 0;
   gfx.getTextBounds(right, 0, 0, &x1, &y1, &tw, &th);
   const int16_t rightX = w - static_cast<int16_t>(tw) - 16;
+  int16_t iconX = rightX - 18;
   if (WiFi.status() == WL_CONNECTED) {
-    drawWifiStatusIcon(gfx, rightX - 20, 33, kColorWhite);
+    drawWifiStatusIcon(gfx, iconX, 33, kColorWhite);
+    iconX -= 28;
+  }
+  if (BleService::isConnected()) {
+    gfx.setTextSize(2);
+    gfx.setCursor(iconX - 14, 18);
+    gfx.print("BT");
   }
   gfx.setCursor(rightX, 18);
   gfx.print(right);
@@ -1356,7 +1364,7 @@ void drawProfileDetail(BoardHal& board) {
 
 // --- Wi-Fi Screens ---
 
-constexpr size_t kWifiSettingsItemCount = 5;
+constexpr size_t kWifiSettingsItemCount = 6;
 
 void drawWifiSettings(BoardHal& board) {
   Adafruit_GFX& gfx = board.gfx();
@@ -1396,8 +1404,12 @@ void drawWifiSettings(BoardHal& board) {
   y += drawRow(board, y, "Saved Networks", ">", g_selected_idx == 1, 1) + kRowGap;
   y += drawRow(board, y, "Keep Wi-Fi On", g_settings.keep_wifi_on ? "ON" : "OFF",
                g_selected_idx == 2, 2) + kRowGap;
-  y += drawRow(board, y, "Connect Mode (Web UI)", ">", g_selected_idx == 3, 3) + kRowGap;
-  drawRow(board, y, "Back", "<", g_selected_idx == 4, 4);
+  y += drawRow(board, y, "Bluetooth (BLE)",
+               !g_settings.ble_enabled ? "OFF"
+                   : (BleService::isConnected() ? "Connected" : "ON"),
+               g_selected_idx == 3, 3) + kRowGap;
+  y += drawRow(board, y, "Connect Mode (Web UI)", ">", g_selected_idx == 4, 4) + kRowGap;
+  drawRow(board, y, "Back", "<", g_selected_idx == 5, 5);
 
   drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
 }
@@ -1816,6 +1828,7 @@ void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
 
 void enterBaseOsSleep(BoardHal& board) {
   BootGuard::clearLastApp();
+  BleService::stop();
   if (WiFi.getMode() != WIFI_OFF) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -1830,6 +1843,7 @@ void enterBaseOsSleep(BoardHal& board) {
 
 void enterBaseOsPowerOff(BoardHal& board) {
   BootGuard::clearLastApp();
+  BleService::stop();
   if (WiFi.getMode() != WIFI_OFF) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -1843,6 +1857,7 @@ void enterBaseOsPowerOff(BoardHal& board) {
 
 void enterBaseOsRestart(BoardHal& board) {
   BootGuard::clearLastApp();
+  BleService::stop();
   drawSleepWallpaper(board, SleepWallpaperStyle::Minimal, "Restarting...");
   board.refresh(true);
   Serial.println("[os] Restarting");
@@ -1852,11 +1867,15 @@ void enterBaseOsRestart(BoardHal& board) {
 }
 
 void launchAppAndReturn(BoardHal& board, const AppEntry& app, PbWakeReason wakeReason) {
+  BleService::stop();
   const AppRunResult res = AppRuntime::runApp(app, wakeReason);
   if (!res.launched && res.error_msg[0] != '\0') {
     setNotice(res.error_msg);
   } else {
     setNotice(nullptr);
+  }
+  if (g_settings.ble_enabled) {
+    BleService::begin(board, g_settings, g_registry);
   }
   // Refresh Launcher cleanly when returning from an app.
   g_screen = OsScreen::Launcher;
@@ -2307,13 +2326,29 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           renderCurrentScreen(board, true);
           break;
         case 3:
-          ConnectMode::run(board, g_settings, g_registry);
-          g_screen = OsScreen::WifiSettings;
-          g_selected_idx = 3;
-          g_last_act_ms = millis();
+          g_settings.ble_enabled = !g_settings.ble_enabled;
+          SettingsStore::save(g_settings);
+          if (g_settings.ble_enabled) {
+            BleService::begin(board, g_settings, g_registry);
+            setNotice("Bluetooth enabled");
+          } else {
+            BleService::stop();
+            setNotice("Bluetooth disabled");
+          }
           renderCurrentScreen(board, true);
           break;
         case 4:
+          BleService::stop();
+          ConnectMode::run(board, g_settings, g_registry);
+          if (g_settings.ble_enabled) {
+            BleService::begin(board, g_settings, g_registry);
+          }
+          g_screen = OsScreen::WifiSettings;
+          g_selected_idx = 4;
+          g_last_act_ms = millis();
+          renderCurrentScreen(board, true);
+          break;
+        case 5:
           g_screen = OsScreen::Settings;
           g_selected_idx = 4;
           renderCurrentScreen(board, true);
@@ -2609,6 +2644,9 @@ void setup() {
 
   g_screen       = OsScreen::Launcher;
   g_selected_idx = 0;
+  if (g_settings.ble_enabled) {
+    BleService::begin(board, g_settings, g_registry);
+  }
   renderCurrentScreen(board, true);
   g_last_act_ms  = millis();
 }
@@ -2616,10 +2654,30 @@ void setup() {
 void loop() {
   BoardHal& board = getBoard();
 
+  BlePollResult bleRes;
+  BleService::poll(board, g_settings, g_registry, bleRes);
+  if (bleRes.activity) {
+    g_last_act_ms = millis();
+  }
+  if (bleRes.startConnectMode) {
+    BleService::stop();
+    ConnectMode::run(board, g_settings, g_registry);
+    if (g_settings.ble_enabled) {
+      BleService::begin(board, g_settings, g_registry);
+    }
+    g_last_act_ms = millis();
+    renderCurrentScreen(board, true);
+    return;
+  }
+  if (bleRes.needsRefresh) {
+    renderCurrentScreen(board, false);
+  }
+
   static bool s_lastWifiConnected = false;
   const bool nowWifiConnected = (WiFi.status() == WL_CONNECTED);
   if (nowWifiConnected != s_lastWifiConnected) {
     s_lastWifiConnected = nowWifiConnected;
+    BleService::refreshInfo(board, g_registry);
     renderCurrentScreen(board, false);
   }
 
@@ -2670,7 +2728,8 @@ void loop() {
     }
   }
 
-  if ((millis() - g_last_act_ms) >= kActivePollWindowMs && WiFi.getMode() == WIFI_OFF) {
+  if ((millis() - g_last_act_ms) >= kActivePollWindowMs &&
+      WiFi.getMode() == WIFI_OFF && !BleService::isActive()) {
     board.enterLightSleep(500);
     const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     if (cause == ESP_SLEEP_WAKEUP_GPIO || cause == ESP_SLEEP_WAKEUP_UART) {
