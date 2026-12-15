@@ -10,6 +10,7 @@
 #include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_sleep.h>
+#include <MinizConfig.h>
 
 #include "ImageRenderer.h"
 #include "PowerMenu.h"
@@ -178,10 +179,41 @@ void api_refresh(bool force_full) {
   }
 }
 
+void checkSerialTransferExit() {
+  static char s_buf[32];
+  static size_t s_len = 0;
+  while (Serial.available() > 0) {
+    const int ch = Serial.read();
+    if (ch < 0) break;
+    if (ch == '\r' || ch == '\n') {
+      s_buf[s_len] = '\0';
+      if (std::strncmp(s_buf, "PB_XFER", 7) == 0) {
+        s_len = 0;
+        Serial.println("[runtime] PB_XFER received in app -> returning to Launcher");
+        Serial.flush();
+        if (g_sleep_cb != nullptr) {
+          g_sleep_cb(g_sleep_ctx);
+        }
+        BootGuard::clearLastApp();
+        if (WiFi.getMode() != WIFI_OFF) {
+          WiFi.disconnect(true);
+          WiFi.mode(WIFI_OFF);
+        }
+        delay(20);
+        ESP.restart();
+      }
+      s_len = 0;
+    } else if (s_len + 1 < sizeof(s_buf)) {
+      s_buf[s_len++] = static_cast<char>(ch);
+    }
+  }
+}
+
 PbEvent api_poll_event(void) {
   if (g_board == nullptr) {
     return PB_EVENT_NONE;
   }
+  checkSerialTransferExit();
   const LogicalEvent ev = g_board->pollEvent();
   if (ev != LogicalEvent::None) {
     g_app_idle_ms = millis();
@@ -312,7 +344,8 @@ PbEvent api_wait_event(uint32_t timeout_ms) {
         sleepSlice = timeout_ms - elapsed;
       }
       g_board->enterLightSleep(sleepSlice);
-      if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+      const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+      if (cause == ESP_SLEEP_WAKEUP_GPIO || cause == ESP_SLEEP_WAKEUP_UART) {
         g_app_idle_ms = millis();
         activeUntil   = g_app_idle_ms + 1500u;
       }
@@ -430,6 +463,29 @@ bool api_mkdir(const char* path) {
   g_board->prepareSdSpi();
   ensureParentDirsRuntime(mapped);
   return SD.exists(mapped) ? true : SD.mkdir(mapped);
+}
+
+size_t api_inflate_raw(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap) {
+  if (src == nullptr || dst == nullptr || src_len == 0 || dst_cap == 0) {
+    return 0;
+  }
+  auto* decomp = static_cast<tinfl_decompressor*>(
+      heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (decomp == nullptr) {
+    return 0;
+  }
+  tinfl_init(decomp);
+  size_t inBytes  = src_len;
+  size_t outBytes = dst_cap;
+  const tinfl_status st = tinfl_decompress(
+      decomp, src, &inBytes, dst, dst, &outBytes,
+      TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | TINFL_FLAG_HAS_MORE_INPUT);
+  heap_caps_free(decomp);
+  if (st == TINFL_STATUS_DONE || st == TINFL_STATUS_NEEDS_MORE_INPUT ||
+      st == TINFL_STATUS_HAS_MORE_OUTPUT) {
+    return outBytes;
+  }
+  return 0;
 }
 
 bool api_file_remove(const char* path) {
@@ -1211,6 +1267,7 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
   g_host_api.get_unix_time  = api_get_unix_time;
   g_host_api.get_local_time = api_get_local_time;
   g_host_api.file_remove    = api_file_remove;
+  g_host_api.inflate_raw    = api_inflate_raw;
 
   const int rc = esp_elf_register_symbol(kPocketBuddySymbols);
   Serial.printf("[runtime] Registered HostApi v%u symbol table (rc=%d)\n",

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// Pocket Buddy HostApi (v6 — backwards-compatible with Core v1..v5)
+// Pocket Buddy HostApi (v7 — backwards-compatible with Core v1..v6)
 //
 // Stable, plain-C ABI boundary between the Base OS (flash) and dynamically
 // loaded external .elf apps on microSD (/apps/<app-id>/bin/<arch>.elf).
@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define PB_HOST_API_VERSION 6u
+#define PB_HOST_API_VERSION 7u
 
 // Hardware capability flags (matches BoardCapabilities).
 #define PB_CAP_SD            (1u << 0)
@@ -260,6 +260,12 @@ typedef struct PbHostApi {
 
   // --- File Deletion (appended in v5) ---
   bool    (*file_remove)(const char* path);
+
+  // --- Raw DEFLATE decompression (appended in v7) ---
+  // Inflates a raw deflate stream (no zlib/gzip header) into dst. Tolerates streams that end
+  // on a flush boundary without a final block (e.g. dictzip chunks). Returns bytes written,
+  // or 0 on error.
+  size_t  (*inflate_raw)(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap);
 } PbHostApi;
 
 // Symbol exported by Base OS to external .elf apps via esp_elf_register_symbol().
