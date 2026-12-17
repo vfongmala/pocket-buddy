@@ -33,6 +33,30 @@ constexpr uint16_t kGt911StatusReg    = 0x814E;
 constexpr uint16_t kGt911PointsReg    = 0x8150;
 constexpr time_t   kMinValidUtc       = 1704067200;  // 2024-01-01 00:00:00 UTC
 
+// LSM6DS3TR-C 6-axis IMU (I2C1 0x6A)
+constexpr uint8_t  kLsm6WhoAmIReg     = 0x0F;
+constexpr uint8_t  kLsm6WhoAmIVal     = 0x6A;
+constexpr uint8_t  kLsm6Ctrl1XlReg    = 0x10;
+constexpr uint8_t  kLsm6Ctrl2GReg     = 0x11;
+constexpr uint8_t  kLsm6Ctrl3CReg     = 0x12;
+constexpr uint8_t  kLsm6OutXLGReg     = 0x22;  // 12 contiguous bytes: gyro (6) + accel (6)
+constexpr uint8_t  kLsm6Ctrl1Xl104Hz  = 0x40;  // 104 Hz, +/-2g
+constexpr uint8_t  kLsm6Ctrl2G104Hz   = 0x40;  // 104 Hz, +/-245 dps
+constexpr uint8_t  kLsm6Ctrl3BduInc   = 0x44;  // BDU=1, IF_INC=1
+constexpr float    kLsm6AccelScale    = 0.061f / 1000.0f;  // g/LSB at +/-2g
+constexpr float    kLsm6GyroScale     = 8.75f / 1000.0f;   // dps/LSB at +/-245 dps
+
+// LEDC PWM buzzer (GPIO 48)
+constexpr uint8_t  kBuzzerLedcBits    = 10;
+constexpr uint32_t kBuzzerBaseFreqHz  = 2000;
+
+void onBuzzerTimer(void* arg) {
+  auto* board = static_cast<StickyBoard*>(arg);
+  if (board != nullptr) {
+    board->buzzerStop();
+  }
+}
+
 uint8_t bcdToDec(uint8_t v) {
   return static_cast<uint8_t>((v >> 4) * 10u + (v & 0x0Fu));
 }
@@ -269,9 +293,11 @@ bool StickyBoard::init() {
     Wire1.setTimeOut(20);
   }
   initRtc();
+  initImu();
 
-  // 6. Initialise GT911 capacitive touchscreen on I2C0 (Wire).
+  // 6. Initialise GT911 capacitive touchscreen on I2C0 (Wire) and PWM buzzer.
   initTouch();
+  initBuzzer();
 
   return true;
 }
@@ -988,6 +1014,8 @@ void StickyBoard::enterDeepSleep() {
   }
 
   unmountSd();
+  setImuEnabled(false);
+  deinitBuzzer();
   display_.hibernate();
   digitalWrite(StickyPins::EPD_PWR_EN, LOW);
 
@@ -1015,6 +1043,8 @@ void StickyBoard::enterDeepSleep() {
 
 void StickyBoard::powerOff() {
   unmountSd();
+  setImuEnabled(false);
+  deinitBuzzer();
   display_.hibernate();
   digitalWrite(StickyPins::EPD_PWR_EN, LOW);
   digitalWrite(StickyPins::TOUCH_EN, LOW);
@@ -1030,6 +1060,171 @@ void StickyBoard::powerOff() {
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(StickyPins::BTN_OK_PWR), 0);
   esp_deep_sleep_start();
+}
+
+void StickyBoard::initImu() {
+  imu_ready_ = false;
+  imu_enabled_ = false;
+  if (!i2c_sensors_ready_) {
+    return;
+  }
+  uint8_t who = 0;
+  if (!imuReadRegs(kLsm6WhoAmIReg, &who, 1) || who != kLsm6WhoAmIVal) {
+    Serial.println("[imu] LSM6DS3TR-C not detected");
+    return;
+  }
+  if (!imuWriteReg(kLsm6Ctrl3CReg, kLsm6Ctrl3BduInc) ||
+      !imuWriteReg(kLsm6Ctrl1XlReg, 0x00) ||
+      !imuWriteReg(kLsm6Ctrl2GReg, 0x00)) {
+    Serial.println("[imu] LSM6DS3TR-C config failed");
+    return;
+  }
+  imu_ready_ = true;
+  Serial.printf("[imu] LSM6DS3TR-C ready at 0x%02X (standby)\n", StickyPins::ADDR_IMU);
+}
+
+bool StickyBoard::imuWriteReg(uint8_t reg, uint8_t val) {
+  if (!i2c_sensors_ready_) {
+    return false;
+  }
+  Wire1.beginTransmission(StickyPins::ADDR_IMU);
+  Wire1.write(reg);
+  Wire1.write(val);
+  return Wire1.endTransmission() == 0;
+}
+
+bool StickyBoard::imuReadRegs(uint8_t reg, uint8_t* buf, uint8_t len) {
+  if (!i2c_sensors_ready_ || buf == nullptr || len == 0) {
+    return false;
+  }
+  Wire1.beginTransmission(StickyPins::ADDR_IMU);
+  Wire1.write(reg);
+  if (Wire1.endTransmission(false) != 0) {
+    return false;
+  }
+  const uint8_t got = Wire1.requestFrom(StickyPins::ADDR_IMU, len, static_cast<uint8_t>(true));
+  if (got != len) {
+    while (Wire1.available()) Wire1.read();
+    return false;
+  }
+  for (uint8_t i = 0; i < len; ++i) {
+    buf[i] = Wire1.read();
+  }
+  return true;
+}
+
+bool StickyBoard::setImuEnabled(bool enabled) {
+  if (!imu_ready_) {
+    return false;
+  }
+  if (enabled == imu_enabled_) {
+    return true;
+  }
+  const bool ok = enabled
+      ? (imuWriteReg(kLsm6Ctrl1XlReg, kLsm6Ctrl1Xl104Hz) &&
+         imuWriteReg(kLsm6Ctrl2GReg, kLsm6Ctrl2G104Hz))
+      : (imuWriteReg(kLsm6Ctrl1XlReg, 0x00) &&
+         imuWriteReg(kLsm6Ctrl2GReg, 0x00));
+  if (ok) {
+    imu_enabled_ = enabled;
+  }
+  return ok;
+}
+
+bool StickyBoard::readImu(ImuSample& out) {
+  out = ImuSample{};
+  if (!imu_ready_ || !imu_enabled_) {
+    return false;
+  }
+  uint8_t raw[12] = {};
+  if (!imuReadRegs(kLsm6OutXLGReg, raw, sizeof(raw))) {
+    return false;
+  }
+  const int16_t rgx = static_cast<int16_t>(raw[0] | (static_cast<uint16_t>(raw[1]) << 8));
+  const int16_t rgy = static_cast<int16_t>(raw[2] | (static_cast<uint16_t>(raw[3]) << 8));
+  const int16_t rgz = static_cast<int16_t>(raw[4] | (static_cast<uint16_t>(raw[5]) << 8));
+  const int16_t rax = static_cast<int16_t>(raw[6] | (static_cast<uint16_t>(raw[7]) << 8));
+  const int16_t ray = static_cast<int16_t>(raw[8] | (static_cast<uint16_t>(raw[9]) << 8));
+  const int16_t raz = static_cast<int16_t>(raw[10] | (static_cast<uint16_t>(raw[11]) << 8));
+
+  // Sticky mounts LSM6DS3TR-C rotated 90 deg relative to panel axes (swapXY).
+  out.ax    = ray * kLsm6AccelScale;
+  out.ay    = rax * kLsm6AccelScale;
+  out.az    = raz * kLsm6AccelScale;
+  out.gx    = rgy * kLsm6GyroScale;
+  out.gy    = rgx * kLsm6GyroScale;
+  out.gz    = rgz * kLsm6GyroScale;
+  out.valid = true;
+  return true;
+}
+
+void StickyBoard::initBuzzer() {
+  buzzer_ready_ = false;
+  if (ledcAttach(static_cast<uint8_t>(StickyPins::BUZZER), kBuzzerBaseFreqHz, kBuzzerLedcBits)) {
+    ledcWrite(static_cast<uint8_t>(StickyPins::BUZZER), 0);
+    if (buzzer_timer_ == nullptr) {
+      esp_timer_create_args_t args{};
+      args.callback = &onBuzzerTimer;
+      args.arg      = this;
+      args.name     = "pb_buzzer";
+      esp_timer_create(&args, &buzzer_timer_);
+    }
+    buzzer_ready_ = true;
+    Serial.printf("[buzzer] LEDC PWM ready on GPIO%d\n", StickyPins::BUZZER);
+  }
+}
+
+void StickyBoard::deinitBuzzer() {
+  if (!buzzer_ready_) {
+    return;
+  }
+  buzzerStop();
+  if (buzzer_timer_ != nullptr) {
+    esp_timer_delete(buzzer_timer_);
+    buzzer_timer_ = nullptr;
+  }
+  ledcDetach(static_cast<uint8_t>(StickyPins::BUZZER));
+  pinMode(StickyPins::BUZZER, INPUT_PULLDOWN);
+  buzzer_ready_ = false;
+}
+
+void StickyBoard::buzzerTone(uint32_t freqHz, uint32_t durationMs, uint8_t volumePct) {
+  if (!buzzer_ready_) {
+    return;
+  }
+  if (buzzer_timer_ != nullptr) {
+    esp_timer_stop(buzzer_timer_);
+  }
+  if (freqHz == 0 || volumePct == 0) {
+    buzzerStop();
+    return;
+  }
+  if (volumePct > 100) {
+    volumePct = 100;
+  }
+  const uint8_t pin = static_cast<uint8_t>(StickyPins::BUZZER);
+  ledcWriteTone(pin, freqHz);
+  // 10-bit resolution: 512 is 50% duty cycle (loudest symmetric square wave).
+  uint32_t duty = (static_cast<uint32_t>(volumePct) * 512u) / 100u;
+  if (duty == 0) {
+    duty = 1;
+  }
+  ledcWrite(pin, duty);
+  if (durationMs > 0 && buzzer_timer_ != nullptr) {
+    esp_timer_start_once(buzzer_timer_, static_cast<uint64_t>(durationMs) * 1000ULL);
+  }
+}
+
+void StickyBoard::buzzerStop() {
+  if (!buzzer_ready_) {
+    return;
+  }
+  if (buzzer_timer_ != nullptr) {
+    esp_timer_stop(buzzer_timer_);
+  }
+  const uint8_t pin = static_cast<uint8_t>(StickyPins::BUZZER);
+  ledcWriteTone(pin, 0);
+  ledcWrite(pin, 0);
 }
 
 #if defined(POCKET_BUDDY_BOARD_STICKY)

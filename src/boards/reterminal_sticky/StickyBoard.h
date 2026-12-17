@@ -3,6 +3,7 @@
 #include "StickySsd1677.h"
 #include "board_hal.h"
 
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -40,6 +41,11 @@ class StickyBoard final : public BoardHal {
   bool             isRtcReady() const override { return rtc_ready_; }
   bool             readRtcUtc(time_t& outUtc) override;
   bool             writeRtcUtc(time_t utc) override;
+  bool             isImuReady() const override { return imu_ready_; }
+  bool             setImuEnabled(bool enabled) override;
+  bool             readImu(ImuSample& out) override;
+  void             buzzerTone(uint32_t freqHz, uint32_t durationMs = 0, uint8_t volumePct = 50) override;
+  void             buzzerStop() override;
 
   void   prepareSdSpi() override;
   bool   mountSd() override;
@@ -82,6 +88,11 @@ class StickyBoard final : public BoardHal {
   void attachTouchInterrupt();
   void initTouch();
   void initRtc();
+  void initImu();
+  void initBuzzer();
+  void deinitBuzzer();
+  bool imuWriteReg(uint8_t reg, uint8_t val);
+  bool imuReadRegs(uint8_t reg, uint8_t* buf, uint8_t len);
   bool gt911ReadReg(uint16_t reg, uint8_t* buf, uint8_t len);
   void gt911ClearStatus();
   bool readBq27220Reg16(uint8_t reg, uint16_t& out);
@@ -100,6 +111,10 @@ class StickyBoard final : public BoardHal {
   bool       sd_mounted_            = false;
   bool       i2c_sensors_ready_     = false;
   bool       rtc_ready_             = false;
+  bool       imu_ready_             = false;
+  bool       imu_enabled_           = false;
+  bool       buzzer_ready_          = false;
+  esp_timer_handle_t buzzer_timer_  = nullptr;
   bool       ignore_ok_until_up_    = false;
   uint8_t    touch_addr_            = 0;
   bool       touch_pressed_         = false;

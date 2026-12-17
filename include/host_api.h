@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// Pocket Buddy HostApi (v7 — backwards-compatible with Core v1..v6)
+// Pocket Buddy HostApi (v8 — backwards-compatible with Core v1..v7)
 //
 // Stable, plain-C ABI boundary between the Base OS (flash) and dynamically
 // loaded external .elf apps on microSD (/apps/<app-id>/bin/<arch>.elf).
@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define PB_HOST_API_VERSION 7u
+#define PB_HOST_API_VERSION 8u
 
 // Hardware capability flags (matches BoardCapabilities).
 #define PB_CAP_SD            (1u << 0)
@@ -65,6 +65,16 @@ typedef struct PbTempHumidity {
   float humidity_rh;
   bool  valid;
 } PbTempHumidity;
+
+typedef struct PbImuSample {
+  float ax;  // Acceleration in g
+  float ay;
+  float az;
+  float gx;  // Angular velocity in deg/s
+  float gy;
+  float gz;
+  bool  valid;
+} PbImuSample;
 
 typedef struct PbTextBounds {
   uint16_t width;
@@ -266,6 +276,15 @@ typedef struct PbHostApi {
   // on a flush boundary without a final block (e.g. dictzip chunks). Returns bytes written,
   // or 0 on error.
   size_t  (*inflate_raw)(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap);
+
+  // --- 6-Axis IMU & PWM Buzzer (appended in v8) ---
+  // IMU boots in standby to save battery; call imu_set_enabled(true) before reading
+  // and imu_set_enabled(false) when done (Base OS also powers it down on app exit/sleep).
+  bool (*imu_set_enabled)(bool enabled);
+  bool (*imu_read)(PbImuSample* out);
+  // Plays a non-blocking PWM tone. duration_ms=0 plays until buzzer_stop(). volume_pct: 0..100.
+  void (*buzzer_tone)(uint32_t freq_hz, uint32_t duration_ms, uint8_t volume_pct);
+  void (*buzzer_stop)(void);
 } PbHostApi;
 
 // Symbol exported by Base OS to external .elf apps via esp_elf_register_symbol().

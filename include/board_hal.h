@@ -75,6 +75,16 @@ struct TempHumidityInfo {
   bool  valid         = false;
 };
 
+struct ImuSample {
+  float ax    = 0.0f;  // Acceleration in g
+  float ay    = 0.0f;
+  float az    = 0.0f;
+  float gx    = 0.0f;  // Angular velocity in deg/s
+  float gy    = 0.0f;
+  float gz    = 0.0f;
+  bool  valid = false;
+};
+
 struct SdFileEntry {
   char     name[64]   = {};
   uint32_t size_bytes = 0;
@@ -157,6 +167,21 @@ class BoardHal {
     (void)utc;
     return false;
   }
+  virtual bool             isImuReady() const { return false; }
+  virtual bool             setImuEnabled(bool enabled) {
+    (void)enabled;
+    return false;
+  }
+  virtual bool             readImu(ImuSample& out) {
+    out = ImuSample{};
+    return false;
+  }
+  virtual void             buzzerTone(uint32_t freqHz, uint32_t durationMs = 0, uint8_t volumePct = 50) {
+    (void)freqHz;
+    (void)durationMs;
+    (void)volumePct;
+  }
+  virtual void             buzzerStop() {}
 
   // Storage (microSD)
   virtual void   prepareSdSpi() = 0;

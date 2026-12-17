@@ -195,6 +195,10 @@ void checkSerialTransferExit() {
           g_sleep_cb(g_sleep_ctx);
         }
         BootGuard::clearLastApp();
+        if (g_board != nullptr) {
+          g_board->buzzerStop();
+          g_board->setImuEnabled(false);
+        }
         if (WiFi.getMode() != WIFI_OFF) {
           WiFi.disconnect(true);
           WiFi.mode(WIFI_OFF);
@@ -225,6 +229,10 @@ PbEvent api_poll_event(void) {
           g_sleep_cb(g_sleep_ctx);
         }
         BootGuard::clearLastApp();
+        if (g_board != nullptr) {
+          g_board->buzzerStop();
+          g_board->setImuEnabled(false);
+        }
         drawSleepWallpaper(*g_board, SleepWallpaperStyle::Minimal, "Returning to Launcher...");
         g_board->refresh(true);
         delay(150);
@@ -242,6 +250,10 @@ PbEvent api_poll_event(void) {
         SystemSettings tmp = *g_settings;
         ProfileStore::switchProfile(res.profile_id, tmp);
         BootGuard::clearLastApp();
+        if (g_board != nullptr) {
+          g_board->buzzerStop();
+          g_board->setImuEnabled(false);
+        }
         drawSleepWallpaper(*g_board, SleepWallpaperStyle::Minimal, "Switching profile...");
         g_board->refresh(true);
         delay(200);
@@ -504,6 +516,44 @@ size_t api_inflate_raw(const uint8_t* src, size_t src_len, uint8_t* dst, size_t 
     return outBytes;
   }
   return 0;
+}
+
+bool api_imu_set_enabled(bool enabled) {
+  return (g_board != nullptr) ? g_board->setImuEnabled(enabled) : false;
+}
+
+bool api_imu_read(PbImuSample* out) {
+  if (out == nullptr || g_board == nullptr) {
+    if (out != nullptr) {
+      std::memset(out, 0, sizeof(*out));
+    }
+    return false;
+  }
+  ImuSample sample{};
+  if (!g_board->readImu(sample)) {
+    std::memset(out, 0, sizeof(*out));
+    return false;
+  }
+  out->ax    = sample.ax;
+  out->ay    = sample.ay;
+  out->az    = sample.az;
+  out->gx    = sample.gx;
+  out->gy    = sample.gy;
+  out->gz    = sample.gz;
+  out->valid = sample.valid;
+  return true;
+}
+
+void api_buzzer_tone(uint32_t freq_hz, uint32_t duration_ms, uint8_t volume_pct) {
+  if (g_board != nullptr) {
+    g_board->buzzerTone(freq_hz, duration_ms, volume_pct);
+  }
+}
+
+void api_buzzer_stop(void) {
+  if (g_board != nullptr) {
+    g_board->buzzerStop();
+  }
 }
 
 bool api_file_remove(const char* path) {
@@ -1284,8 +1334,12 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
   g_host_api.poll_touch     = api_poll_touch;
   g_host_api.get_unix_time  = api_get_unix_time;
   g_host_api.get_local_time = api_get_local_time;
-  g_host_api.file_remove    = api_file_remove;
-  g_host_api.inflate_raw    = api_inflate_raw;
+  g_host_api.file_remove     = api_file_remove;
+  g_host_api.inflate_raw     = api_inflate_raw;
+  g_host_api.imu_set_enabled = api_imu_set_enabled;
+  g_host_api.imu_read        = api_imu_read;
+  g_host_api.buzzer_tone     = api_buzzer_tone;
+  g_host_api.buzzer_stop     = api_buzzer_stop;
 
   const int rc = esp_elf_register_symbol(kPocketBuddySymbols);
   Serial.printf("[runtime] Registered HostApi v%u symbol table (rc=%d)\n",
@@ -1360,6 +1414,8 @@ AppRunResult AppRuntime::runApp(const AppEntry& app, PbWakeReason wakeReason) {
   res.exit_code = esp_elf_request(&elf, 0, 1, argv);
 
   esp_elf_deinit(&elf);
+  g_board->buzzerStop();
+  g_board->setImuEnabled(false);
   api_net_disconnect_wifi();
   g_sleep_cb        = nullptr;
   g_sleep_ctx       = nullptr;
