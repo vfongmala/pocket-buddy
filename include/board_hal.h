@@ -136,6 +136,14 @@ class BoardHal {
     return false;
   }
   virtual bool         isTouchReady() const { return false; }
+  virtual bool         isTouchPressed() const { return false; }
+  virtual bool         hasPendingTouchActivity() const { return false; }
+  virtual void         waitForActivity(uint32_t timeoutMs) {
+    (void)timeoutMs;
+  }
+  virtual void         setPowerSaving(bool enabled) {
+    (void)enabled;
+  }
 
   // Battery, Sensors & RTC
   virtual BatteryInfo      readBattery() = 0;

@@ -3,6 +3,9 @@
 #include "StickySsd1677.h"
 #include "board_hal.h"
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
 namespace pocketbuddy {
 
 class StickyBoard final : public BoardHal {
@@ -28,6 +31,10 @@ class StickyBoard final : public BoardHal {
   LogicalEvent     pollEvent() override;
   bool             pollTouch(TouchEvent& out) override;
   bool             isTouchReady() const override { return touch_addr_ != 0; }
+  bool             isTouchPressed() const override { return touch_pressed_; }
+  bool             hasPendingTouchActivity() const override;
+  void             waitForActivity(uint32_t timeoutMs) override;
+  void             setPowerSaving(bool enabled) override;
   BatteryInfo      readBattery() override;
   TempHumidityInfo readTempHumidity() override;
   bool             isRtcReady() const override { return rtc_ready_; }
@@ -57,6 +64,8 @@ class StickyBoard final : public BoardHal {
   static constexpr int16_t  kTouchTapSlopPx       = 28;
   static constexpr int16_t  kTouchSwipeMinPx      = 48;
   static constexpr uint32_t kTouchLongPressMs     = 550;
+  static constexpr uint8_t  kTouchFastReadRetries = 3;
+  static constexpr uint32_t kLowPowerCpuMhz       = 80;
 
   struct ButtonTracker {
     int8_t            pin              = -1;
@@ -70,6 +79,7 @@ class StickyBoard final : public BoardHal {
 
   void deselectAllSpi();
   void attachButtonInterrupts();
+  void attachTouchInterrupt();
   void initTouch();
   void initRtc();
   bool gt911ReadReg(uint16_t reg, uint8_t* buf, uint8_t len);
@@ -93,13 +103,20 @@ class StickyBoard final : public BoardHal {
   bool       ignore_ok_until_up_    = false;
   uint8_t    touch_addr_            = 0;
   bool       touch_pressed_         = false;
-  bool       touch_moved_           = false;
+  bool       touch_moved_long_      = false;
+  bool       touch_moved_tap_       = false;
   bool       touch_long_fired_      = false;
+  uint8_t    touch_read_failures_   = 0;
   uint32_t   touch_down_ms_         = 0;
   int16_t    touch_down_x_          = 0;
   int16_t    touch_down_y_          = 0;
   int16_t    touch_last_x_          = 0;
   int16_t    touch_last_y_          = 0;
+  volatile bool      touch_irq_pending_ = false;
+  SemaphoreHandle_t  activity_sem_      = nullptr;
+  StaticSemaphore_t  activity_sem_buf_{};
+  uint32_t           normal_cpu_mhz_    = 240;
+  bool               low_power_cpu_     = false;
 };
 
 }  // namespace pocketbuddy

@@ -315,7 +315,7 @@ PowerMenuResult showPowerMenu(BoardHal& board, const SystemSettings& settings,
       result.action = PowerAction::Cancel;
       break;
     }
-    delay(10);
+    board.waitForActivity(50);
   }
 
   if (result.action == PowerAction::Cancel && snapshot != nullptr) {
