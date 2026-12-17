@@ -256,7 +256,7 @@ bool showTouchKeyboard(BoardHal& board,
         }
       }
     }
-    delay(10);
+    board.waitForActivity(50);
   }
 }
 

@@ -82,11 +82,18 @@ void releaseGpioHold(int8_t pin) {
 struct ButtonIsrCtx {
   volatile bool*     latched;
   volatile uint32_t* last_us;
+  SemaphoreHandle_t* sem;
+};
+
+struct TouchIsrCtx {
+  volatile bool*     pending;
+  SemaphoreHandle_t* sem;
 };
 
 ButtonIsrCtx g_ok_isr_ctx{};
 ButtonIsrCtx g_up_isr_ctx{};
 ButtonIsrCtx g_down_isr_ctx{};
+TouchIsrCtx  g_touch_isr_ctx{};
 
 void IRAM_ATTR onButtonFalling(void* arg) {
   auto* ctx = static_cast<ButtonIsrCtx*>(arg);
@@ -95,6 +102,25 @@ void IRAM_ATTR onButtonFalling(void* arg) {
   if (!(*ctx->latched) && (nowUs - *ctx->last_us) >= 40000u) {
     *ctx->latched = true;
     *ctx->last_us = nowUs;
+  }
+  if (ctx->sem != nullptr && *ctx->sem != nullptr) {
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(*ctx->sem, &woken);
+    if (woken == pdTRUE) {
+      portYIELD_FROM_ISR();
+    }
+  }
+}
+
+void IRAM_ATTR onTouchEdge(void* arg) {
+  auto* ctx = static_cast<TouchIsrCtx*>(arg);
+  *ctx->pending = true;
+  if (ctx->sem != nullptr && *ctx->sem != nullptr) {
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(*ctx->sem, &woken);
+    if (woken == pdTRUE) {
+      portYIELD_FROM_ISR();
+    }
   }
 }
 
@@ -209,7 +235,11 @@ bool StickyBoard::init() {
   releaseGpioHold(StickyPins::SD_CS);
   releaseGpioHold(StickyPins::TOUCH_EN);
 
-  // 2. Remaining buttons (active-LOW with 10K external pull-ups).
+  // 2. Remaining buttons (active-LOW with 10K external pull-ups) and wake semaphore.
+  normal_cpu_mhz_ = getCpuFrequencyMhz();
+  if (activity_sem_ == nullptr) {
+    activity_sem_ = xSemaphoreCreateBinaryStatic(&activity_sem_buf_);
+  }
   pinMode(StickyPins::BTN_UP, INPUT_PULLUP);
   pinMode(StickyPins::BTN_DOWN, INPUT_PULLUP);
   attachButtonInterrupts();
@@ -282,13 +312,69 @@ void StickyBoard::refresh(bool forceFull) {
 }
 
 void StickyBoard::attachButtonInterrupts() {
-  g_ok_isr_ctx   = {&btn_ok_.isr_latched,   &btn_ok_.isr_last_us};
-  g_up_isr_ctx   = {&btn_up_.isr_latched,   &btn_up_.isr_last_us};
-  g_down_isr_ctx = {&btn_down_.isr_latched, &btn_down_.isr_last_us};
+  g_ok_isr_ctx   = {&btn_ok_.isr_latched,   &btn_ok_.isr_last_us,   &activity_sem_};
+  g_up_isr_ctx   = {&btn_up_.isr_latched,   &btn_up_.isr_last_us,   &activity_sem_};
+  g_down_isr_ctx = {&btn_down_.isr_latched, &btn_down_.isr_last_us, &activity_sem_};
 
   attachInterruptArg(digitalPinToInterrupt(StickyPins::BTN_OK_PWR), onButtonFalling, &g_ok_isr_ctx, FALLING);
   attachInterruptArg(digitalPinToInterrupt(StickyPins::BTN_UP),     onButtonFalling, &g_up_isr_ctx, FALLING);
   attachInterruptArg(digitalPinToInterrupt(StickyPins::BTN_DOWN),   onButtonFalling, &g_down_isr_ctx, FALLING);
+}
+
+void StickyBoard::attachTouchInterrupt() {
+  if (touch_addr_ == 0) {
+    return;
+  }
+  g_touch_isr_ctx = {&touch_irq_pending_, &activity_sem_};
+  attachInterruptArg(digitalPinToInterrupt(StickyPins::TOUCH_INT), onTouchEdge, &g_touch_isr_ctx, CHANGE);
+}
+
+bool StickyBoard::hasPendingTouchActivity() const {
+  if (touch_addr_ == 0) {
+    return false;
+  }
+  return touch_irq_pending_;
+}
+
+void StickyBoard::waitForActivity(uint32_t timeoutMs) {
+  if (timeoutMs == 0) {
+    yield();
+    return;
+  }
+  // Never block when an interrupt has already latched input or a touch/button needs fast service.
+  if (touch_irq_pending_ || btn_ok_.isr_latched || btn_up_.isr_latched || btn_down_.isr_latched) {
+    return;
+  }
+  if (anyButtonPressed() || anyButtonLatched() || touch_pressed_ ||
+      (touch_read_failures_ > 0 && touch_read_failures_ <= kTouchFastReadRetries)) {
+    if (timeoutMs > 10u) {
+      timeoutMs = 10u;
+    }
+  }
+  if (activity_sem_ != nullptr) {
+    TickType_t ticks = pdMS_TO_TICKS(timeoutMs);
+    if (ticks == 0) {
+      ticks = 1;
+    }
+    xSemaphoreTake(activity_sem_, ticks);
+  } else {
+    delay(timeoutMs > 10u ? 10u : timeoutMs);
+  }
+}
+
+void StickyBoard::setPowerSaving(bool enabled) {
+  if (normal_cpu_mhz_ == 0) {
+    return;
+  }
+  if (enabled && !low_power_cpu_) {
+    if (setCpuFrequencyMhz(kLowPowerCpuMhz)) {
+      low_power_cpu_ = true;
+    }
+  } else if (!enabled && low_power_cpu_) {
+    if (setCpuFrequencyMhz(normal_cpu_mhz_)) {
+      low_power_cpu_ = false;
+    }
+  }
 }
 
 bool StickyBoard::anyButtonPressed() const {
@@ -448,7 +534,8 @@ void StickyBoard::initTouch() {
 
   if (touch_addr_ != 0) {
     gt911ClearStatus();
-    Serial.printf("[touch] GT911 ready at 0x%02X\n", touch_addr_);
+    attachTouchInterrupt();
+    Serial.printf("[touch] GT911 ready at 0x%02X (INT=GPIO%d)\n", touch_addr_, StickyPins::TOUCH_INT);
   } else {
     Serial.println("[touch] GT911 not detected");
   }
@@ -461,7 +548,7 @@ bool StickyBoard::gt911ReadReg(uint16_t reg, uint8_t* buf, uint8_t len) {
   Wire.beginTransmission(touch_addr_);
   Wire.write(static_cast<uint8_t>(reg >> 8));
   Wire.write(static_cast<uint8_t>(reg & 0xFF));
-  if (Wire.endTransmission(true) != 0) {
+  if (Wire.endTransmission(false) != 0) {
     return false;
   }
   const uint8_t got = Wire.requestFrom(touch_addr_, len, static_cast<uint8_t>(true));
@@ -492,14 +579,13 @@ bool StickyBoard::pollTouch(TouchEvent& out) {
     return false;
   }
 
+  // Clear IRQ flag before reading 0x814E so any edge arriving during I2C re-latches it.
+  touch_irq_pending_ = false;
+
   const uint32_t now = millis();
-  uint8_t status = 0;
-  if (!gt911ReadReg(kGt911StatusReg, &status, 1)) {
-    return false;
-  }
 
   // Fire long-press while finger is still held motionless (no new frames arrive).
-  if (touch_pressed_ && !touch_long_fired_ && !touch_moved_ &&
+  if (touch_pressed_ && !touch_long_fired_ && !touch_moved_long_ &&
       (now - touch_down_ms_) >= kTouchLongPressMs) {
     touch_long_fired_ = true;
     out.gesture = TouchGesture::LongPress;
@@ -510,6 +596,15 @@ bool StickyBoard::pollTouch(TouchEvent& out) {
     Serial.printf("[touch] %s (%d,%d)\n", gestureName(out.gesture), out.x, out.y);
     return true;
   }
+
+  uint8_t status = 0;
+  if (!gt911ReadReg(kGt911StatusReg, &status, 1)) {
+    if (touch_read_failures_ <= kTouchFastReadRetries) {
+      ++touch_read_failures_;
+    }
+    return false;
+  }
+  touch_read_failures_ = 0;
 
   if ((status & 0x80u) == 0) {
     return false;  // Buffer not ready
@@ -539,7 +634,8 @@ bool StickyBoard::pollTouch(TouchEvent& out) {
 
     if (!touch_pressed_) {
       touch_pressed_    = true;
-      touch_moved_      = false;
+      touch_moved_long_ = false;
+      touch_moved_tap_  = false;
       touch_long_fired_ = false;
       touch_down_ms_    = now;
       touch_down_x_     = lx;
@@ -551,7 +647,10 @@ bool StickyBoard::pollTouch(TouchEvent& out) {
     const int16_t dx = lx - touch_down_x_;
     const int16_t dy = ly - touch_down_y_;
     if (std::abs(dx) > kTouchTapSlopPx || std::abs(dy) > kTouchTapSlopPx || count > 1) {
-      touch_moved_ = true;
+      touch_moved_long_ = true;
+    }
+    if (std::abs(dx) >= kTouchSwipeMinPx || std::abs(dy) >= kTouchSwipeMinPx || count > 1) {
+      touch_moved_tap_ = true;
     }
     return false;
   }
@@ -579,7 +678,8 @@ bool StickyBoard::pollTouch(TouchEvent& out) {
     } else {
       out.gesture = (dy > 0) ? TouchGesture::SwipeDown : TouchGesture::SwipeUp;
     }
-  } else if (!touch_moved_) {
+  } else if (!touch_moved_tap_) {
+    // Use touch-down point for tap routing so finger roll during lift doesn't miss small targets.
     out.gesture = TouchGesture::Tap;
     out.x       = touch_down_x_;
     out.y       = touch_down_y_;

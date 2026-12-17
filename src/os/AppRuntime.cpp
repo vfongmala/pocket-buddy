@@ -315,17 +315,25 @@ PbEvent api_wait_event(uint32_t timeout_ms) {
   BootGuard::markAppHealthy();
 
   const uint32_t start = millis();
-  uint32_t activeUntil = start + 1500u;
   while (true) {
     const PbEvent ev = api_poll_event();
     if (ev != PB_EVENT_NONE) {
+      g_board->setPowerSaving(false);
       return ev;
+    }
+
+    // Wake immediately when GT911 TOUCH_INT fires so mini-apps service touch in <1ms.
+    if (g_board->hasPendingTouchActivity()) {
+      g_board->setPowerSaving(false);
+      g_app_idle_ms = millis();
+      return PB_EVENT_NONE;
     }
 
     // Enforce Base OS idle screen timeout while waiting.
     if (g_settings != nullptr && g_settings->sleep_timeout_sec > 0) {
       const uint32_t timeoutLimit = static_cast<uint32_t>(g_settings->sleep_timeout_sec) * 1000u;
       if ((millis() - g_app_idle_ms) >= timeoutLimit) {
+        g_board->setPowerSaving(false);
         triggerAppSleep();
       }
     }
@@ -336,21 +344,31 @@ PbEvent api_wait_event(uint32_t timeout_ms) {
       return PB_EVENT_NONE;
     }
 
-    // Stay in fast 10ms active polling right after entering wait_event or waking on GPIO.
-    // Skip manual light sleep while Wi-Fi is kept on (ESP32 modem-sleep handles idle power).
-    if (static_cast<int32_t>(now - activeUntil) >= 0 && WiFi.getMode() == WIFI_OFF) {
-      uint32_t sleepSlice = 500;
-      if (timeout_ms > 0 && (timeout_ms - elapsed) < sleepSlice) {
-        sleepSlice = timeout_ms - elapsed;
-      }
-      g_board->enterLightSleep(sleepSlice);
-      const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-      if (cause == ESP_SLEEP_WAKEUP_GPIO || cause == ESP_SLEEP_WAKEUP_UART) {
-        g_app_idle_ms = millis();
-        activeUntil   = g_app_idle_ms + 1500u;
-      }
-    } else {
-      delay(15);
+    const bool touchDown = g_board->isTouchPressed();
+    if (touchDown) {
+      g_app_idle_ms = now;
+    }
+
+    // Drop CPU to low-power frequency when idle (Wi-Fi off, no finger down) while
+    // keeping TOUCH_INT and button ISRs live for sub-millisecond wakeup.
+    const bool idle = !touchDown && ((now - g_app_idle_ms) >= 300u);
+    g_board->setPowerSaving(idle && WiFi.getMode() == WIFI_OFF);
+
+    uint32_t waitSlice = Serial ? 50u : 250u;
+    if (touchDown && waitSlice > 10u) {
+      waitSlice = 10u;
+    }
+    if (timeout_ms > 0 && (timeout_ms - elapsed) < waitSlice) {
+      waitSlice = timeout_ms - elapsed;
+    }
+    g_board->waitForActivity(waitSlice);
+
+    // If a touch edge arrived or a finger is held down (for long-press timing),
+    // return immediately so the mini-app's loop calls poll_touch().
+    if (g_board->hasPendingTouchActivity() || touchDown) {
+      g_board->setPowerSaving(false);
+      g_app_idle_ms = millis();
+      return PB_EVENT_NONE;
     }
   }
 }

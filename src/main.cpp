@@ -1794,7 +1794,7 @@ bool showConfirmDialog(BoardHal& board, const char* title,
         }
       }
     }
-    delay(10);
+    board.waitForActivity(50);
   }
 }
 
@@ -2693,6 +2693,7 @@ void loop() {
   const LogicalEvent ev = board.pollEvent();
 
   if (ev != LogicalEvent::None) {
+    board.setPowerSaving(false);
     handleEvent(board, ev);
     // Start active polling window AFTER screen refresh completes.
     g_last_act_ms = millis();
@@ -2701,9 +2702,15 @@ void loop() {
 
   TouchEvent tev{};
   if (board.pollTouch(tev)) {
+    board.setPowerSaving(false);
     handleTouch(board, tev);
     g_last_act_ms = millis();
     return;
+  }
+
+  if (board.isTouchPressed()) {
+    board.setPowerSaving(false);
+    g_last_act_ms = millis();
   }
 
   // Keep the header clock fresh when the minute rolls over on Launcher.
@@ -2713,6 +2720,7 @@ void loop() {
     localtime_r(&now, &t);
     if (g_last_clk_min != -1 && t.tm_min != g_last_clk_min) {
       g_last_clk_min = t.tm_min;
+      board.setPowerSaving(false);
       renderCurrentScreen(board, false);
     } else if (g_last_clk_min == -1) {
       g_last_clk_min = t.tm_min;
@@ -2723,20 +2731,16 @@ void loop() {
   if (g_settings.sleep_timeout_sec > 0) {
     const uint32_t limitMs = static_cast<uint32_t>(g_settings.sleep_timeout_sec) * 1000u;
     if ((millis() - g_last_act_ms) >= limitMs) {
+      board.setPowerSaving(false);
       enterBaseOsSleep(board);
       return;
     }
   }
 
-  if ((millis() - g_last_act_ms) >= kActivePollWindowMs &&
-      WiFi.getMode() == WIFI_OFF && !BleService::isActive()) {
-    board.enterLightSleep(500);
-    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-    if (cause == ESP_SLEEP_WAKEUP_GPIO || cause == ESP_SLEEP_WAKEUP_UART) {
-      // Stay in fast active polling so debounce / serial transfer captures everything.
-      g_last_act_ms = millis();
-    }
-  } else {
-    delay(15);
-  }
+  // Drop CPU to low-power frequency when idle (Wi-Fi/BLE off) while keeping TOUCH_INT
+  // and button ISRs live for sub-millisecond wakeup via waitForActivity().
+  const bool idle = (millis() - g_last_act_ms) >= 300u;
+  board.setPowerSaving(idle && WiFi.getMode() == WIFI_OFF && !BleService::isActive());
+  const uint32_t waitMs = (Serial || BleService::isActive()) ? 50u : 250u;
+  board.waitForActivity(waitMs);
 }
