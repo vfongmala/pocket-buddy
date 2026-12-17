@@ -70,6 +70,8 @@ constexpr int      kHitPickerPrev      = -201;
 constexpr int      kHitPickerNext      = -202;
 constexpr int      kHitPickerCancel    = -203;
 constexpr int      kHitPickerSave      = -204;
+constexpr int      kHitTestBuzzer      = -205;
+constexpr int      kHitRefreshInfo     = -206;
 
 struct ScannedWifi {
   char    ssid[33] = {};
@@ -879,6 +881,7 @@ void drawDeviceInfo(BoardHal& board) {
   const BatteryInfo batt = board.readBattery();
   const TempHumidityInfo env = board.readTempHumidity();
 
+  clearHitBoxes();
   board.clearBuffer();
   drawHeader(board, "Device Info");
 
@@ -943,12 +946,50 @@ void drawDeviceInfo(BoardHal& board) {
                 board.isTouchReady() ? "GT911 ready" : "Unavailable");
   line(buf);
 
+  if (board.isImuReady()) {
+    board.setImuEnabled(true);
+    delay(15);  // Wait for first 104 Hz sample after wake from standby
+    ImuSample imu{};
+    const bool ok = board.readImu(imu);
+    board.setImuEnabled(false);
+    if (ok && imu.valid) {
+      std::snprintf(buf, sizeof(buf), "IMU:     %.2f, %.2f, %.2f g",
+                    static_cast<double>(imu.ax),
+                    static_cast<double>(imu.ay),
+                    static_cast<double>(imu.az));
+    } else {
+      std::snprintf(buf, sizeof(buf), "IMU:     LSM6DS3TR-C read err");
+    }
+  } else {
+    std::snprintf(buf, sizeof(buf), "IMU:     Unavailable");
+  }
+  line(buf);
+
   char dtBuf[32];
   char tzBuf[16];
   SettingsStore::formatLocalDateTime(g_settings, dtBuf, sizeof(dtBuf));
   SettingsStore::formatTimezoneLabel(g_settings.tz_offset_min, tzBuf, sizeof(tzBuf));
   std::snprintf(buf, sizeof(buf), "Clock:   %s (%s)", dtBuf, tzBuf);
   line(buf);
+
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+  const int16_t h = static_cast<int16_t>(board.screenHeight());
+  const int16_t btnY = h - 72 - 64;
+  const int16_t btnH = 48;
+  const int16_t btnW = (w - 32 - 12) / 2;
+  auto drawInfoBtn = [&](int16_t bx, const char* label, int hitId) {
+    gfx.drawRect(bx, btnY, btnW, btnH, kColorBlack);
+    gfx.setTextSize(2);
+    gfx.setTextColor(kColorBlack);
+    int16_t x1 = 0, y1 = 0;
+    uint16_t tw = 0, th = 0;
+    gfx.getTextBounds(label, 0, 0, &x1, &y1, &tw, &th);
+    gfx.setCursor(bx + (btnW - static_cast<int16_t>(tw)) / 2, btnY + (btnH - 16) / 2);
+    gfx.print(label);
+    registerRectHitBox(bx, btnY, btnW, btnH, hitId);
+  };
+  drawInfoBtn(16, "Refresh IMU", kHitRefreshInfo);
+  drawInfoBtn(16 + btnW + 12, "Test Buzzer", kHitTestBuzzer);
 
   drawFooter(board, "Tap / OK / Hold UP: back", "Hold OK: sleep / power off");
 }
@@ -2551,11 +2592,23 @@ void handleTouch(BoardHal& board, const TouchEvent& tev) {
   }
 
   if (tev.gesture == TouchGesture::Tap) {
-    if (g_screen == OsScreen::DeviceInfo || g_screen == OsScreen::WallpaperPreview) {
+    if (g_screen == OsScreen::WallpaperPreview) {
       handleEvent(board, LogicalEvent::Back);
       return;
     }
     const int hitIdx = findHitBox(tev.x, tev.y);
+    if (g_screen == OsScreen::DeviceInfo) {
+      if (hitIdx == kHitTestBuzzer) {
+        board.buzzerTone(2600, 120, 60);
+        return;
+      }
+      if (hitIdx == kHitRefreshInfo) {
+        renderCurrentScreen(board, false);
+        return;
+      }
+      handleEvent(board, LogicalEvent::Back);
+      return;
+    }
     if (hitIdx == kHitPickerCancel) {
       handleEvent(board, LogicalEvent::Back);
       return;
