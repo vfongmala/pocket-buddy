@@ -185,6 +185,81 @@ uint16_t StickyBoard::screenHeight() const {
   return static_cast<uint16_t>(display_.height());
 }
 
+void StickyBoard::setRotation(uint8_t rot) {
+  rot &= 3u;
+  if (rot == logical_rot_) {
+    return;
+  }
+  logical_rot_ = rot;
+  // Native SSD1677 panel is 800x480; GFX rot 3 is upright portrait (logical 0).
+  display_.setRotation(static_cast<uint8_t>((3u - rot) & 3u));
+  // Cancel any in-flight touch gesture so coordinates don't jump across rotations.
+  touch_pressed_ = false;
+  Serial.printf("[rot] set=%u (%ux%u)\n",
+                static_cast<unsigned>(logical_rot_),
+                static_cast<unsigned>(display_.width()),
+                static_cast<unsigned>(display_.height()));
+}
+
+bool StickyBoard::updateAutoRotation(bool enabled) {
+  if (!enabled || !imu_ready_) {
+    auto_rot_since_ms_ = 0;
+    return false;
+  }
+  if (!imu_enabled_) {
+    setImuEnabled(true);
+    return false;
+  }
+  const uint32_t now = millis();
+  if ((now - auto_rot_last_poll_ms_) < 200u) {
+    return false;
+  }
+  auto_rot_last_poll_ms_ = now;
+
+  ImuSample s{};
+  if (!readImu(s) || !s.valid) {
+    return false;
+  }
+  // Ignore when lying flat (table/desk) so orientation stays locked.
+  if (std::abs(s.az) > 0.78f) {
+    auto_rot_since_ms_ = 0;
+    return false;
+  }
+
+  int8_t candidate = -1;
+  constexpr float kThresh = 0.60f;
+  if (s.ay > kThresh && std::abs(s.ax) < 0.45f) {
+    candidate = 0;  // Portrait 0 deg (top edge up)
+  } else if (s.ax < -kThresh && std::abs(s.ay) < 0.45f) {
+    candidate = 1;  // Landscape 90 deg CW (old left edge up)
+  } else if (s.ay < -kThresh && std::abs(s.ax) < 0.45f) {
+    candidate = 2;  // Portrait 180 deg (old bottom edge up)
+  } else if (s.ax > kThresh && std::abs(s.ay) < 0.45f) {
+    candidate = 3;  // Landscape 270 deg CW (old right edge up)
+  }
+
+  if (candidate < 0 || static_cast<uint8_t>(candidate) == logical_rot_) {
+    auto_rot_since_ms_ = 0;
+    return false;
+  }
+  if (auto_rot_since_ms_ == 0 || auto_rot_candidate_ != static_cast<uint8_t>(candidate)) {
+    auto_rot_candidate_ = static_cast<uint8_t>(candidate);
+    auto_rot_since_ms_  = now;
+    return false;
+  }
+  if ((now - auto_rot_since_ms_) < 600u) {
+    return false;
+  }
+  auto_rot_since_ms_ = 0;
+  Serial.printf("[rot] auto -> %u (ax=%.2f ay=%.2f az=%.2f)\n",
+                static_cast<unsigned>(auto_rot_candidate_),
+                static_cast<double>(s.ax),
+                static_cast<double>(s.ay),
+                static_cast<double>(s.az));
+  setRotation(auto_rot_candidate_);
+  return true;
+}
+
 void StickyBoard::deselectAllSpi() {
   digitalWrite(StickyPins::EPD_CS, HIGH);
   digitalWrite(StickyPins::SD_CS, HIGH);
@@ -646,13 +721,32 @@ bool StickyBoard::pollTouch(TouchEvent& out) {
     }
 
     // Sticky's GT911 reports coordinates starting at byte 0 (no track-id):
-    // rawX in 0..479, rawY in 0..799. Portrait rotation=3 maps x=rawX, y=799-rawY.
+    // rawX in 0..479, rawY in 0..799. Upright portrait (logical_rot_=0): px=rawX, py=799-rawY.
     const uint16_t rawX = static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8);
     const uint16_t rawY = static_cast<uint16_t>(raw[2]) | (static_cast<uint16_t>(raw[3]) << 8);
+    const int16_t px = static_cast<int16_t>(rawX);
+    const int16_t py = static_cast<int16_t>(799 - static_cast<int16_t>(rawY));
+    int16_t lx = px;
+    int16_t ly = py;
+    switch (logical_rot_) {
+      case 1:  // Landscape 90 CW (800x480)
+        lx = static_cast<int16_t>(799 - py);
+        ly = px;
+        break;
+      case 2:  // Portrait 180 (480x800)
+        lx = static_cast<int16_t>(479 - px);
+        ly = static_cast<int16_t>(799 - py);
+        break;
+      case 3:  // Landscape 270 CW (800x480)
+        lx = py;
+        ly = static_cast<int16_t>(479 - px);
+        break;
+      case 0:
+      default:
+        break;
+    }
     const int16_t maxX  = static_cast<int16_t>(screenWidth()) - 1;
     const int16_t maxY  = static_cast<int16_t>(screenHeight()) - 1;
-    int16_t lx = static_cast<int16_t>(rawX);
-    int16_t ly = static_cast<int16_t>(maxY - static_cast<int16_t>(rawY));
     if (lx < 0) lx = 0;
     if (lx > maxX) lx = maxX;
     if (ly < 0) ly = 0;
@@ -1147,13 +1241,14 @@ bool StickyBoard::readImu(ImuSample& out) {
   const int16_t ray = static_cast<int16_t>(raw[8] | (static_cast<uint16_t>(raw[9]) << 8));
   const int16_t raz = static_cast<int16_t>(raw[10] | (static_cast<uint16_t>(raw[11]) << 8));
 
-  // Sticky mounts LSM6DS3TR-C rotated 90 deg relative to panel axes (swapXY).
-  out.ax    = ray * kLsm6AccelScale;
-  out.ay    = rax * kLsm6AccelScale;
-  out.az    = raz * kLsm6AccelScale;
-  out.gx    = rgy * kLsm6GyroScale;
-  out.gy    = rgx * kLsm6GyroScale;
-  out.gz    = rgz * kLsm6GyroScale;
+  // Map LSM6DS3TR-C to standard right-handed portrait frame (+X right, +Y up, +Z out of screen).
+  // Verified on Sticky: upright portrait has raw ray ~ -1g, so chip is rotated 180 deg in XY.
+  out.ax    = -rax * kLsm6AccelScale;
+  out.ay    = -ray * kLsm6AccelScale;
+  out.az    =  raz * kLsm6AccelScale;
+  out.gx    = -rgx * kLsm6GyroScale;
+  out.gy    = -rgy * kLsm6GyroScale;
+  out.gz    =  rgz * kLsm6GyroScale;
   out.valid = true;
   return true;
 }

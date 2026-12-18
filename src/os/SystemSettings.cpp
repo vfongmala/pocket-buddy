@@ -54,9 +54,11 @@ void loadProfilePrefs(uint8_t profileId, SystemSettings& out) {
   // Defaults for a fresh profile
   out.sleep_timeout_sec       = 300;
   out.font_size_preset        = 2;
+  out.display_size_preset     = 2;
   out.sleep_wallpaper         = SleepWallpaperStyle::Minimal;
   out.sleep_wallpaper_file[0] = '\0';
   out.launcher_mode           = LauncherViewMode::List;
+  out.rotation_mode           = RotationMode::Portrait;
 
   char ns[8];
   profileNamespace(profileId, ns);
@@ -67,12 +69,15 @@ void loadProfilePrefs(uint8_t profileId, SystemSettings& out) {
     hasProfileNs = up.isKey("inited");
     if (hasProfileNs) {
       out.sleep_timeout_sec = up.getUShort("timeout_s", out.sleep_timeout_sec);
-      out.font_size_preset  = up.getUChar("font_sz", out.font_size_preset);
+      out.font_size_preset    = up.getUChar("font_sz", out.font_size_preset);
+      out.display_size_preset = up.getUChar("disp_sz", out.display_size_preset);
       const uint8_t wp      = up.getUChar("wallpaper", static_cast<uint8_t>(out.sleep_wallpaper));
       out.sleep_wallpaper   = (wp <= 4) ? static_cast<SleepWallpaperStyle>(wp) : SleepWallpaperStyle::Minimal;
       up.getString("wp_file", out.sleep_wallpaper_file, sizeof(out.sleep_wallpaper_file));
       const uint8_t lm      = up.getUChar("lnch_mode", static_cast<uint8_t>(out.launcher_mode));
       out.launcher_mode     = (lm <= 2) ? static_cast<LauncherViewMode>(lm) : LauncherViewMode::List;
+      const uint8_t rm      = up.getUChar("rot_mode", static_cast<uint8_t>(out.rotation_mode));
+      out.rotation_mode     = (rm <= 4) ? static_cast<RotationMode>(rm) : RotationMode::Portrait;
     }
     up.end();
   }
@@ -95,6 +100,9 @@ void loadProfilePrefs(uint8_t profileId, SystemSettings& out) {
   if (out.font_size_preset < 1 || out.font_size_preset > 3) {
     out.font_size_preset = 2;
   }
+  if (out.display_size_preset < 1 || out.display_size_preset > 3) {
+    out.display_size_preset = 2;
+  }
 }
 
 void saveProfilePrefs(const SystemSettings& s) {
@@ -107,9 +115,11 @@ void saveProfilePrefs(const SystemSettings& s) {
   up.putBool("inited", true);
   up.putUShort("timeout_s", s.sleep_timeout_sec);
   up.putUChar("font_sz", s.font_size_preset);
+  up.putUChar("disp_sz", s.display_size_preset);
   up.putUChar("wallpaper", static_cast<uint8_t>(s.sleep_wallpaper));
   up.putString("wp_file", s.sleep_wallpaper_file);
   up.putUChar("lnch_mode", static_cast<uint8_t>(s.launcher_mode));
+  up.putUChar("rot_mode", static_cast<uint8_t>(s.rotation_mode));
   up.end();
 }
 
@@ -197,6 +207,26 @@ const char* SettingsStore::fontSizeLabel(uint8_t preset) {
     case 3:  return "Large";
     case 2:
     default: return "Medium";
+  }
+}
+
+const char* SettingsStore::displaySizeLabel(uint8_t preset) {
+  switch (preset) {
+    case 1:  return "Small";
+    case 3:  return "Large";
+    case 2:
+    default: return "Default";
+  }
+}
+
+const char* SettingsStore::rotationModeLabel(RotationMode mode) {
+  switch (mode) {
+    case RotationMode::Landscape:    return "Landscape";
+    case RotationMode::Portrait180:  return "Portrait 180";
+    case RotationMode::Landscape270: return "Landscape 270";
+    case RotationMode::Auto:         return "Auto";
+    case RotationMode::Portrait:
+    default:                         return "Portrait";
   }
 }
 

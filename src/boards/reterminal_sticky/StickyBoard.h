@@ -19,6 +19,11 @@ class StickyBoard final : public BoardHal {
   uint32_t    capabilities() const override;
   uint16_t    screenWidth() const override;
   uint16_t    screenHeight() const override;
+  uint8_t     rotation() const override { return logical_rot_; }
+  void        setRotation(uint8_t rot) override;
+  void        setAutoRotation(bool enabled) override { auto_rot_enabled_ = enabled; }
+  bool        isAutoRotationEnabled() const override { return auto_rot_enabled_; }
+  bool        updateAutoRotation(bool enabled) override;
 
   Adafruit_GFX& gfx() override { return display_; }
   void          clearBuffer() override;
@@ -107,6 +112,11 @@ class StickyBoard final : public BoardHal {
 
   WakeReason wake_reason_           = WakeReason::ColdBoot;
   uint8_t    partial_count_         = 0;
+  uint8_t    logical_rot_           = 0;
+  bool       auto_rot_enabled_      = false;
+  uint8_t    auto_rot_candidate_    = 0;
+  uint32_t   auto_rot_since_ms_     = 0;
+  uint32_t   auto_rot_last_poll_ms_ = 0;
   bool       has_done_full_refresh_ = false;
   bool       sd_mounted_            = false;
   bool       i2c_sensors_ready_     = false;

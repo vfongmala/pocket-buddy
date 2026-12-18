@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// Pocket Buddy HostApi (v8 — backwards-compatible with Core v1..v7)
+// Pocket Buddy HostApi (v9 — backwards-compatible with Core v1..v8)
 //
 // Stable, plain-C ABI boundary between the Base OS (flash) and dynamically
 // loaded external .elf apps on microSD (/apps/<app-id>/bin/<arch>.elf).
@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define PB_HOST_API_VERSION 8u
+#define PB_HOST_API_VERSION 9u
 
 // Hardware capability flags (matches BoardCapabilities).
 #define PB_CAP_SD            (1u << 0)
@@ -40,6 +40,7 @@ typedef enum PbEvent {
   PB_EVENT_BACK        = 4,
   PB_EVENT_POWER_SLEEP = 5,
   PB_EVENT_POWER_OFF   = 6,
+  PB_EVENT_ROTATED     = 7,  // Appended in v9: screen orientation/size changed
 } PbEvent;
 
 typedef enum PbWakeReason {
@@ -80,6 +81,32 @@ typedef struct PbTextBounds {
   uint16_t width;
   uint16_t height;
 } PbTextBounds;
+
+typedef struct PbRect {
+  int16_t x;
+  int16_t y;
+  int16_t w;
+  int16_t h;
+} PbRect;
+
+// Device-agnostic responsive layout metrics for the current orientation (appended in v9).
+typedef struct PbViewport {
+  int16_t width;         // Current logical screen width
+  int16_t height;        // Current logical screen height
+  int16_t content_x;     // Safe content left margin
+  int16_t content_y;     // Safe content top (below standard header + pad)
+  int16_t content_w;     // Safe content width (width - 2*margin)
+  int16_t content_h;     // Safe content height (between header and footer - pad)
+  int16_t header_h;      // Standard header bar height
+  int16_t footer_h;      // Active footer height (compact single-line in landscape)
+  int16_t margin;        // Standard outer margin
+  int16_t gap;           // Standard spacing between adjacent items
+  int16_t row_h;         // Recommended list row height for active font size
+  uint8_t rotation;      // Logical rotation 0..3
+  bool    is_landscape;  // true when width > height
+  uint8_t display_size;  // Base OS Display Size preset (1=Small, 2=Default, 3=Large)
+  uint8_t font_size;     // Base OS UI Font Size preset (1=Small, 2=Medium, 3=Large)
+} PbViewport;
 
 typedef struct PbDirEntry {
   char     name[96];
@@ -147,6 +174,21 @@ typedef struct PbUiApi {
   // Loads a TrueType font from microSD (e.g. "/fonts/EBGaramond.ttf" or "EBGaramond.ttf").
   // Pass NULL or "" to revert to the built-in bitmap fallback.
   bool (*set_font)(const char* ttf_path);
+
+  // --- Responsive Layout Helpers (appended in v9) ---
+  // Populates device- and orientation-aware safe-area metrics.
+  void   (*get_viewport)(PbViewport* out);
+  // Returns a horizontal slot rect spanning col_span of cols columns inside the content area
+  // (e.g. cols=1,span=1 for full width; cols=2,span=1 for half width; cols=3,span=2 for 2/3).
+  PbRect (*layout_span)(int16_t y, int16_t h, uint8_t cols, uint8_t col_idx, uint8_t col_span);
+  // Returns cell rect idx (row-major) inside a cols x rows grid within [area_y, area_y+area_h).
+  PbRect (*layout_grid_cell)(int16_t area_y, int16_t area_h, uint8_t cols, uint8_t rows, uint8_t idx);
+  // Returns how many rows of height row_h (plus standard gap) fit between start_y and footer - reserve_bottom.
+  size_t (*rows_per_page)(int16_t start_y, int16_t row_h, int16_t reserve_bottom);
+  // Draws a thin vertical scrollbar along the right margin when total > visible.
+  void   (*draw_scrollbar)(int16_t top_y, int16_t bot_y, size_t total, size_t start, size_t visible);
+  // Draws a centered "Loading..." popup in the OS built-in font and triggers a fast refresh.
+  void   (*show_loading)(const char* title, const char* subtitle);
 } PbUiApi;
 
 // --- Extension Sub-Table: ZIP Archive Reader (v2, PSRAM-backed) ---
@@ -285,6 +327,14 @@ typedef struct PbHostApi {
   // Plays a non-blocking PWM tone. duration_ms=0 plays until buzzer_stop(). volume_pct: 0..100.
   void (*buzzer_tone)(uint32_t freq_hz, uint32_t duration_ms, uint8_t volume_pct);
   void (*buzzer_stop)(void);
+
+  // --- Screen Rotation (appended in v9) ---
+  // Logical rotation relative to upright portrait:
+  //   0 = Portrait (0 deg), 1 = Landscape (90 deg CW),
+  //   2 = Portrait (180 deg), 3 = Landscape (270 deg CW).
+  // Calling set_rotation() updates screen_width/screen_height and remaps touch coordinates.
+  uint8_t (*get_rotation)(void);
+  void    (*set_rotation)(uint8_t rot);
 } PbHostApi;
 
 // Symbol exported by Base OS to external .elf apps via esp_elf_register_symbol().

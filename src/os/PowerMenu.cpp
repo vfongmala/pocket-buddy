@@ -82,8 +82,25 @@ void drawFullPowerMenu(BoardHal& board,
   }
   gfx.setTextColor(kColorBlack);
 
-  auto drawItemRow = [&](int16_t ry, const char* left, const char* badge, bool sel) -> int16_t {
-    const uint8_t sz = 2;
+  const bool land = (w > h);
+  const uint8_t dsz = (settings.display_size_preset >= 1 && settings.display_size_preset <= 3)
+                          ? settings.display_size_preset
+                          : 2u;
+  const uint8_t fsz = (settings.font_size_preset >= 1 && settings.font_size_preset <= 3)
+                          ? settings.font_size_preset
+                          : 2u;
+  int16_t rowHBase = (dsz == 1u) ? 36 : ((dsz == 3u) ? 58 : 46);
+  const int16_t rowGap = (dsz == 1u) ? 6 : ((dsz == 3u) ? 12 : 8);
+  const int16_t fh = land ? 40 : 72;
+  const int16_t homeBtnH = (dsz == 1u) ? 38 : ((dsz == 3u) ? (land ? 48 : 56) : (land ? 44 : 50));
+  if (land) {
+    const int16_t reserve = fh + (showGoToLauncher ? (homeBtnH + 22) : 12);
+    const int16_t avail = h - reserve - 92;
+    const int16_t maxRow = (avail - rowGap * 3) / 4;
+    if (maxRow > 30 && rowHBase > maxRow) rowHBase = maxRow;
+  }
+  auto drawItemRow = [&](int16_t rx, int16_t rw, int16_t ry, const char* left, const char* badge, bool sel) -> int16_t {
+    const uint8_t sz = (land && fsz > 2u) ? 2u : fsz;
     const int16_t charW = static_cast<int16_t>(sz * 6);
     const int16_t lineH = static_cast<int16_t>(sz * 8);
     const int16_t lineGap = 4;
@@ -97,8 +114,8 @@ void drawFullPowerMenu(BoardHal& board,
       badgeW = static_cast<int16_t>(tw);
     }
 
-    const int16_t rightLimit = (badgeW > 0) ? (w - badgeW - 38) : (w - 28);
-    const int16_t availW = rightLimit - 32;
+    const int16_t rightLimit = (badgeW > 0) ? (rx + rw - badgeW - 22) : (rx + rw - 12);
+    const int16_t availW = rightLimit - (rx + 16);
     const size_t maxChars = (availW > charW * 4) ? static_cast<size_t>(availW / charW) : 4;
 
     char lines[2][48] = {};
@@ -140,76 +157,84 @@ void drawFullPowerMenu(BoardHal& board,
     }
 
     const int16_t blockH = static_cast<int16_t>(lineCount * lineH + (lineCount - 1) * lineGap);
-    const int16_t rowH   = (blockH + 16 > kRowH) ? static_cast<int16_t>(blockH + 16) : kRowH;
+    const int16_t rowH   = (blockH + 14 > rowHBase) ? static_cast<int16_t>(blockH + 14) : rowHBase;
 
-    gfx.drawRect(16, ry, w - 32, rowH, kColorBlack);
+    gfx.drawRect(rx, ry, rw, rowH, kColorBlack);
     if (sel) {
-      gfx.drawRect(18, ry + 2, w - 36, rowH - 4, kColorBlack);
-      gfx.fillRect(16, ry, 8, rowH, kColorBlack);
+      gfx.drawRect(rx + 2, ry + 2, rw - 4, rowH - 4, kColorBlack);
+      gfx.fillRect(rx, ry, 8, rowH, kColorBlack);
     }
     gfx.setTextSize(sz);
     int16_t ly = ry + (rowH - blockH) / 2;
     for (size_t li = 0; li < lineCount; ++li) {
-      gfx.setCursor(32, ly);
+      gfx.setCursor(rx + 16, ly);
       gfx.print(lines[li]);
       ly += lineH + lineGap;
     }
     if (badgeW > 0) {
-      gfx.setCursor(w - badgeW - 28, ry + (rowH - lineH) / 2);
+      gfx.setCursor(rx + rw - badgeW - 12, ry + (rowH - lineH) / 2);
       gfx.print(badge);
     }
     return rowH;
   };
 
-  int16_t y = 68;
+  const int16_t colGap = 16;
+  const int16_t colW = land ? ((w - 32 - colGap) / 2) : (w - 32);
+  const int16_t leftX = 16;
+  const int16_t rightX = land ? (16 + colW + colGap) : 16;
+
+  int16_t y = 66;
 
   // --- PROFILES section (quick profile switcher) ---
   gfx.setTextSize(2);
-  gfx.setCursor(16, y);
+  gfx.setCursor(leftX, y);
   gfx.print("SWITCH PROFILE");
-  y += 28;
+  y += 26;
 
   for (size_t i = 0; i < kMaxProfiles; ++i) {
     if (!roster.slots[i].used) continue;
     const bool isActive = (roster.slots[i].id == roster.active_id);
     const size_t idx = entryCount;
     const int16_t rh =
-        drawItemRow(y, roster.slots[i].name, isActive ? "Active" : "Switch", selected == idx);
+        drawItemRow(leftX, colW, y, roster.slots[i].name, isActive ? "Active" : "Switch", selected == idx);
     entries[entryCount++] = MenuEntry{
-        16, y, static_cast<int16_t>(w - 32), rh,
+        leftX, y, colW, rh,
         isActive ? PowerAction::Cancel : PowerAction::SwitchProfile,
         roster.slots[i].id,
     };
-    y += rh + kRowGap;
+    y += rh + rowGap;
   }
 
-  y += 12;
-
   // --- POWER section ---
+  if (land) {
+    y = 66;
+  } else {
+    y += 12;
+  }
   gfx.setTextSize(2);
-  gfx.setCursor(16, y);
+  gfx.setCursor(rightX, y);
   gfx.print("POWER");
-  y += 28;
+  y += 26;
 
   for (size_t i = 0; i < 4; ++i) {
     const size_t idx = entryCount;
-    const int16_t rh = drawItemRow(y, kPowerLabels[i], kPowerDetails[i], selected == idx);
+    const int16_t rh = drawItemRow(rightX, colW, y, kPowerLabels[i], kPowerDetails[i], selected == idx);
     entries[entryCount++] = MenuEntry{
-        16, y, static_cast<int16_t>(w - 32), rh, kPowerActions[i], 0};
-    y += rh + kRowGap;
+        rightX, y, colW, rh, kPowerActions[i], 0};
+    y += rh + rowGap;
   }
 
   // Footer
-  const int16_t footerY = h - 72;
+  const int16_t footerY = h - fh;
 
   // Dedicated Home button separated at the bottom of the power screen.
   if (showGoToLauncher) {
     const size_t idx = entryCount;
     const bool sel = (selected == idx);
-    const int16_t btnW = 220;
-    const int16_t btnH = 50;
+    const int16_t btnW = (dsz == 3u) ? 250 : ((dsz == 1u) ? 190 : 220);
+    const int16_t btnH = homeBtnH;
     const int16_t btnX = (w - btnW) / 2;
-    const int16_t btnY = footerY - btnH - 16;
+    const int16_t btnY = footerY - btnH - 12;
 
     gfx.drawRect(btnX, btnY, btnW, btnH, kColorBlack);
     if (sel) {
@@ -228,12 +253,17 @@ void drawFullPowerMenu(BoardHal& board,
     entries[entryCount++] = MenuEntry{btnX, btnY, btnW, btnH, PowerAction::GoToLauncher, 0};
   }
 
+  gfx.fillRect(0, footerY - 2, w, fh + 2, kColorWhite);
   gfx.drawFastHLine(16, footerY, w - 32, kColorBlack);
   gfx.setTextSize(2);
   gfx.setCursor(16, footerY + 12);
-  gfx.print("Tap / OK: select");
-  gfx.setCursor(16, footerY + 38);
-  gfx.print("Swipe right / Hold UP: cancel");
+  if (land) {
+    gfx.print("Tap / OK: select  |  Swipe right / Hold UP: cancel");
+  } else {
+    gfx.print("Tap / OK: select");
+    gfx.setCursor(16, footerY + 38);
+    gfx.print("Swipe right / Hold UP: cancel");
+  }
 }
 
 }  // namespace
@@ -309,6 +339,13 @@ PowerMenuResult showPowerMenu(BoardHal& board, const SystemSettings& settings,
           break;
         }
       }
+    }
+
+    if (board.updateAutoRotation()) {
+      entryCount = 0;
+      drawFullPowerMenu(board, settings, roster, showGoToLauncher, selected, entries, entryCount);
+      board.refresh(true);
+      continue;
     }
 
     if ((millis() - openMs) >= 30000u) {

@@ -8,9 +8,11 @@ namespace pocketbuddy {
 
 namespace {
 
-constexpr int16_t kKeyH      = 58;
-constexpr int16_t kKeyGap    = 5;
-constexpr int16_t kKeysTopY  = 210;
+constexpr int16_t kKeyHPortrait  = 58;
+constexpr int16_t kKeyHLandscape = 54;
+constexpr int16_t kKeyGap        = 5;
+constexpr int16_t kKeysTopPort   = 210;
+constexpr int16_t kKeysTopLand   = 152;
 
 enum class KbMode : uint8_t {
   Lower = 0,
@@ -29,7 +31,7 @@ struct KeyRect {
 
 constexpr size_t kMaxKeys = 48;
 
-size_t buildKeys(int16_t sw, KbMode mode, KeyRect* out) {
+size_t buildKeys(int16_t sw, int16_t sh, KbMode mode, KeyRect* out) {
   static constexpr const char* kRowsLower[4] = {
       "1234567890",
       "qwertyuiop",
@@ -53,6 +55,9 @@ size_t buildKeys(int16_t sw, KbMode mode, KeyRect* out) {
                                 ? kRowsUpper
                                 : ((mode == KbMode::Symbols) ? kRowsSym : kRowsLower);
 
+  const bool land = (sw > sh);
+  const int16_t kKeyH = land ? kKeyHLandscape : kKeyHPortrait;
+  const int16_t kKeysTopY = land ? kKeysTopLand : kKeysTopPort;
   size_t count = 0;
   const int16_t margin = 10;
   const int16_t usableW = sw - margin * 2;
@@ -193,12 +198,19 @@ bool showTouchKeyboard(BoardHal& board,
 
   KbMode mode = (buf[0] == '\0' && maxChars <= 20) ? KbMode::Upper : KbMode::Lower;
   KeyRect keys[kMaxKeys];
-  size_t keyCount = buildKeys(static_cast<int16_t>(board.screenWidth()), mode, keys);
+  size_t keyCount = buildKeys(static_cast<int16_t>(board.screenWidth()),
+                              static_cast<int16_t>(board.screenHeight()), mode, keys);
 
   drawKeyboard(board, title, buf, maxChars, mode, keys, keyCount);
   board.refresh(true);
 
   while (true) {
+    if (board.updateAutoRotation()) {
+      keyCount = buildKeys(static_cast<int16_t>(board.screenWidth()),
+                           static_cast<int16_t>(board.screenHeight()), mode, keys);
+      drawKeyboard(board, title, buf, maxChars, mode, keys, keyCount);
+      board.refresh(true);
+    }
     const LogicalEvent ev = board.pollEvent();
     if (ev == LogicalEvent::Back) {
       return false;
@@ -231,10 +243,12 @@ bool showTouchKeyboard(BoardHal& board,
               }
             } else if (k.special == 1) {
               mode = (mode == KbMode::Upper) ? KbMode::Lower : KbMode::Upper;
-              keyCount = buildKeys(static_cast<int16_t>(board.screenWidth()), mode, keys);
+              keyCount = buildKeys(static_cast<int16_t>(board.screenWidth()),
+                                   static_cast<int16_t>(board.screenHeight()), mode, keys);
             } else if (k.special == 6) {
               mode = (mode == KbMode::Symbols) ? KbMode::Lower : KbMode::Symbols;
-              keyCount = buildKeys(static_cast<int16_t>(board.screenWidth()), mode, keys);
+              keyCount = buildKeys(static_cast<int16_t>(board.screenWidth()),
+                                   static_cast<int16_t>(board.screenHeight()), mode, keys);
             } else if (k.special == 2) {
               if (len > 0) {
                 buf[len - 1] = '\0';
@@ -245,7 +259,8 @@ bool showTouchKeyboard(BoardHal& board,
                 buf[len + 1] = '\0';
                 if (mode == KbMode::Upper && k.special == 0 && maxChars <= 20) {
                   mode = KbMode::Lower;
-                  keyCount = buildKeys(static_cast<int16_t>(board.screenWidth()), mode, keys);
+                  keyCount = buildKeys(static_cast<int16_t>(board.screenWidth()),
+                                   static_cast<int16_t>(board.screenHeight()), mode, keys);
                 }
               }
             }

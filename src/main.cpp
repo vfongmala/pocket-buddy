@@ -47,7 +47,9 @@ enum class OsScreen : uint8_t {
 
 enum class PickerKind : uint8_t {
   LauncherMode = 0,
+  DisplaySize,
   FontSize,
+  Rotation,
   Timeout,
   WallpaperStyle,
   Timezone,
@@ -139,16 +141,80 @@ uint8_t uiTextSize() {
              : 2;
 }
 
+uint8_t uiDisplaySize() {
+  return (g_settings.display_size_preset >= 1 && g_settings.display_size_preset <= 3)
+             ? g_settings.display_size_preset
+             : 2;
+}
+
 int16_t uiRowHeight() {
-  switch (uiTextSize()) {
-    case 1:  return 34;
-    case 3:  return 54;
-    case 2:
-    default: return 44;
-  }
+  // Base height follows Display Size; expands if Font Size requires more room.
+  int16_t h = (uiDisplaySize() == 1) ? 36 : ((uiDisplaySize() == 3) ? 58 : 46);
+  const int16_t minFont = (uiTextSize() == 3) ? 48 : ((uiTextSize() == 2) ? 38 : 30);
+  return (h < minFont) ? minFont : h;
 }
 
 constexpr int16_t kRowGap = 10;
+
+size_t g_last_list_total   = 0;
+size_t g_last_list_visible = 1;
+
+bool isLandscape(BoardHal& board) {
+  return board.screenWidth() > board.screenHeight();
+}
+
+int16_t footerHeight(BoardHal& board) {
+  return isLandscape(board) ? 40 : 72;
+}
+
+int16_t contentBottomY(BoardHal& board) {
+  // Reserve footer height plus 10 px bottom padding so content never overlaps footer.
+  return static_cast<int16_t>(board.screenHeight()) - footerHeight(board) - 10;
+}
+
+size_t rowsPerPage(BoardHal& board, int16_t startY, int16_t reserveBottom = 0) {
+  const int16_t avail = contentBottomY(board) - reserveBottom - startY + kRowGap;
+  const int16_t step  = uiRowHeight() + kRowGap;
+  if (avail <= step || step <= 0) {
+    return 1;
+  }
+  return static_cast<size_t>(avail / step);
+}
+
+size_t scrollWindowStart(size_t selected, size_t total, size_t visible) {
+  if (visible == 0 || total <= visible) {
+    return 0;
+  }
+  if (selected >= total) {
+    selected = total - 1;
+  }
+  const size_t page = selected / visible;
+  size_t start = page * visible;
+  if (start + visible > total) {
+    start = total - visible;
+  }
+  return start;
+}
+
+void drawScrollbar(BoardHal& board, int16_t topY, int16_t botY,
+                   size_t total, size_t start, size_t visible) {
+  if (total <= visible || visible == 0 || botY <= topY + 12) {
+    return;
+  }
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t trackX = static_cast<int16_t>(board.screenWidth()) - 8;
+  const int16_t trackH = botY - topY;
+  gfx.drawRect(trackX, topY, 4, trackH, kColorBlack);
+  int16_t thumbH = static_cast<int16_t>((static_cast<int32_t>(trackH) * static_cast<int32_t>(visible)) /
+                                        static_cast<int32_t>(total));
+  if (thumbH < 18) thumbH = 18;
+  if (thumbH > trackH) thumbH = trackH;
+  const size_t maxStart = total - visible;
+  const int16_t thumbY = topY + static_cast<int16_t>(
+      (static_cast<int32_t>(trackH - thumbH) * static_cast<int32_t>(start)) /
+      static_cast<int32_t>(maxStart > 0 ? maxStart : 1));
+  gfx.fillRect(trackX, thumbY, 4, thumbH, kColorBlack);
+}
 
 int16_t uiLineStep() {
   switch (uiTextSize()) {
@@ -234,16 +300,31 @@ void drawFooter(BoardHal& board, const char* line1, const char* line2) {
   Adafruit_GFX& gfx = board.gfx();
   const int16_t w = static_cast<int16_t>(board.screenWidth());
   const int16_t h = static_cast<int16_t>(board.screenHeight());
-  const int16_t footerY = h - 72;
+  const int16_t fh = footerHeight(board);
+  const int16_t footerY = h - fh;
 
+  // Always clear footer strip so scrolling/overflowing content can never bleed behind it.
+  gfx.fillRect(0, footerY - 2, w, fh + 2, kColorWhite);
   gfx.drawFastHLine(16, footerY, w - 32, kColorBlack);
   gfx.setTextColor(kColorBlack);
+  gfx.setTextWrap(false);
   gfx.setTextSize(2);
-  gfx.setCursor(16, footerY + 12);
-  gfx.print(line1);
-  if (line2 != nullptr) {
-    gfx.setCursor(16, footerY + 38);
-    gfx.print(line2);
+  if (isLandscape(board)) {
+    char combined[120];
+    if (line2 != nullptr && line2[0] != '\0') {
+      std::snprintf(combined, sizeof(combined), "%s  |  %s", line1 ? line1 : "", line2);
+    } else {
+      std::snprintf(combined, sizeof(combined), "%s", line1 ? line1 : "");
+    }
+    gfx.setCursor(16, footerY + 12);
+    gfx.print(combined);
+  } else {
+    gfx.setCursor(16, footerY + 12);
+    gfx.print(line1 ? line1 : "");
+    if (line2 != nullptr) {
+      gfx.setCursor(16, footerY + 38);
+      gfx.print(line2);
+    }
   }
 }
 
@@ -353,6 +434,33 @@ int16_t drawRow(BoardHal& board, int16_t y, const char* left, const char* right,
     gfx.print(right);
   }
   return rowH;
+}
+
+struct MenuRow {
+  const char* left  = "";
+  const char* right = "";
+  size_t      idx   = 0;
+};
+
+void drawScrollableRows(BoardHal& board, int16_t startY, const MenuRow* rows, size_t count,
+                        int16_t reserveBottom = 0) {
+  const int16_t botY = contentBottomY(board) - reserveBottom;
+  const size_t visible = rowsPerPage(board, startY, reserveBottom);
+  const size_t start = scrollWindowStart(g_selected_idx, count, visible);
+  const size_t end = (start + visible < count) ? (start + visible) : count;
+  g_last_list_total = count;
+  g_last_list_visible = visible;
+
+  int16_t y = startY;
+  for (size_t i = start; i < end; ++i) {
+    if (y + uiRowHeight() > botY) {
+      break;
+    }
+    const int16_t rh = drawRow(board, y, rows[i].left, rows[i].right,
+                               g_selected_idx == rows[i].idx, rows[i].idx);
+    y += rh + kRowGap;
+  }
+  drawScrollbar(board, startY, botY, count, start, visible);
 }
 
 // --- Launcher Screen (List / Card / Thumbnail Grid) ---
@@ -503,15 +611,37 @@ void drawTruncatedCentered(Adafruit_GFX& gfx, int16_t cx, int16_t y, int16_t max
   gfx.print(buf);
 }
 
+size_t launcherPerPage(BoardHal& board, int16_t startY) {
+  const int16_t botY = contentBottomY(board);
+  const int16_t avail = botY - startY;
+  const bool land = isLandscape(board);
+  if (g_settings.launcher_mode == LauncherViewMode::Card) {
+    const int16_t cols = land ? 2 : 1;
+    const uint8_t ds = uiDisplaySize();
+    const int16_t cardH = (ds == 1) ? (land ? 66 : 72) : ((ds == 3) ? (land ? 92 : 104) : (land ? 78 : 86));
+    const int16_t gap = 12;
+    int16_t rows = (avail + gap) / (cardH + gap);
+    if (rows < 1) rows = 1;
+    return static_cast<size_t>(cols * rows);
+  }
+  if (g_settings.launcher_mode == LauncherViewMode::Thumbnail) {
+    return land ? 8u : 6u;  // 4x2 in landscape, 2x3 in portrait
+  }
+  return rowsPerPage(board, startY);
+}
+
 void drawLauncher(BoardHal& board) {
   Adafruit_GFX& gfx = board.gfx();
   const int16_t w = static_cast<int16_t>(board.screenWidth());
+  const bool land = isLandscape(board);
   const size_t total = launcherItemCount();
   if (g_selected_idx >= total) {
     g_selected_idx = 0;
   }
 
   clearHitBoxes();
+  g_last_list_total = 0;
+  g_last_list_visible = 1;
   board.clearBuffer();
   {
     ProfileRoster roster;
@@ -538,51 +668,32 @@ void drawLauncher(BoardHal& board) {
   }
 
   if (g_settings.launcher_mode == LauncherViewMode::List) {
-    const uint8_t sz = uiTextSize();
-    const int16_t lineStep = uiLineStep();
-
-    gfx.setTextSize(sz);
-    gfx.setCursor(16, y);
-    gfx.print("APPS");
-    y += lineStep + 4;
-
-    if (g_registry.count() == 0) {
-      const int16_t boxH = lineStep * 2 + 24;
-      gfx.drawRect(16, y, w - 32, boxH, kColorBlack);
-      gfx.setCursor(28, y + 12);
-      gfx.print(board.isSdMounted() ? "No apps installed yet." : "No microSD card.");
-      gfx.setCursor(28, y + 12 + lineStep);
-      gfx.print("Drop .elf in /apps/");
-      y += boxH + 16;
-    } else {
-      for (size_t i = 0; i < g_registry.count(); ++i) {
-        const AppEntry& app = g_registry.at(i);
-        const char* badge = app.compatible ? "" : app.incompat_msg;
-        y += drawRow(board, y, app.name, badge, g_selected_idx == i, i) + kRowGap;
-      }
-      y += 8;
+    MenuRow rows[20];
+    size_t count = 0;
+    for (size_t i = 0; i < g_registry.count() && count < 19; ++i) {
+      const AppEntry& app = g_registry.at(i);
+      rows[count++] = MenuRow{app.name, app.compatible ? "" : app.incompat_msg, i};
     }
-
-    gfx.setTextSize(sz);
-    gfx.setCursor(16, y);
-    gfx.print("SYSTEM");
-    y += lineStep;
-
-    const size_t settingsIdx = g_registry.count();
-    drawRow(board, y, "Settings", ">", g_selected_idx == settingsIdx, settingsIdx);
+    rows[count++] = MenuRow{"Settings", ">", g_registry.count()};
+    drawScrollableRows(board, y, rows, count);
 
     drawFooter(board,
-               board.isTouchReady() ? "Tap item or UP/DN + OK" : "UP/DN: select   OK: open",
+               (count > g_last_list_visible) ? "Tap item | Swipe U/D: scroll"
+                                             : (board.isTouchReady() ? "Tap item or UP/DN + OK" : "UP/DN: select   OK: open"),
                "Hold UP: clear  OK: power menu");
     return;
   }
 
-  // --- Card & Thumbnail modes (paginated, 6 items per page) ---
-  constexpr size_t kPerPage = 6;
-  const size_t pageCount = (total + kPerPage - 1) / kPerPage;
-  const size_t curPage   = g_selected_idx / kPerPage;
-  const size_t pageStart = curPage * kPerPage;
-  const size_t pageEnd   = (pageStart + kPerPage < total) ? (pageStart + kPerPage) : total;
+  // --- Card & Thumbnail modes (dynamically paginated for portrait/landscape) ---
+  size_t perPage = launcherPerPage(board, y + 6);
+  size_t pageCount = (total + perPage - 1) / perPage;
+  if (pageCount > 1) {
+    perPage = launcherPerPage(board, y + 32);
+    pageCount = (total + perPage - 1) / perPage;
+  }
+  const size_t curPage   = g_selected_idx / perPage;
+  const size_t pageStart = curPage * perPage;
+  const size_t pageEnd   = (pageStart + perPage < total) ? (pageStart + perPage) : total;
 
   if (pageCount > 1) {
     char topLeft[32];
@@ -597,31 +708,42 @@ void drawLauncher(BoardHal& board) {
     y += 6;
   }
 
+  const int16_t botY = contentBottomY(board);
+  const int16_t availH = botY - y;
+
   if (g_settings.launcher_mode == LauncherViewMode::Card) {
-    const int16_t cardX = 16;
-    const int16_t cardW = w - 34;
-    const int16_t cardH = 86;
-    const int16_t gap   = 12;
+    const uint8_t ds = uiDisplaySize();
+    const int16_t cols  = land ? 2 : 1;
+    const int16_t gapX  = 14;
+    const int16_t gapY  = 12;
+    const int16_t cardW = (w - 34 - (cols - 1) * gapX) / cols;
+    const int16_t cardH = (ds == 1) ? (land ? 66 : 72) : ((ds == 3) ? (land ? 92 : 104) : (land ? 78 : 86));
 
     for (size_t i = pageStart; i < pageEnd; ++i) {
+      const size_t slot = i - pageStart;
+      const int16_t col = static_cast<int16_t>(slot % static_cast<size_t>(cols));
+      const int16_t row = static_cast<int16_t>(slot / static_cast<size_t>(cols));
+      const int16_t cardX = 16 + col * (cardW + gapX);
+      const int16_t cardY = y + row * (cardH + gapY);
+      if (cardY + cardH > botY) break;
       const LauncherItem item = getLauncherItem(i);
       const bool sel = (i == g_selected_idx);
 
-      // Subtle e-ink drop shadow
-      gfx.fillRect(cardX + 3, y + 3, cardW, cardH, kColorBlack);
-      gfx.fillRect(cardX, y, cardW, cardH, kColorWhite);
+      gfx.fillRect(cardX + 3, cardY + 3, cardW, cardH, kColorBlack);
+      gfx.fillRect(cardX, cardY, cardW, cardH, kColorWhite);
       if (sel) {
-        gfx.drawRect(cardX, y, cardW, cardH, kColorBlack);
-        gfx.drawRect(cardX + 2, y + 2, cardW - 4, cardH - 4, kColorBlack);
-        gfx.fillRect(cardX, y, 8, cardH, kColorBlack);
+        gfx.drawRect(cardX, cardY, cardW, cardH, kColorBlack);
+        gfx.drawRect(cardX + 2, cardY + 2, cardW - 4, cardH - 4, kColorBlack);
+        gfx.fillRect(cardX, cardY, 8, cardH, kColorBlack);
       } else {
-        gfx.drawRect(cardX, y, cardW, cardH, kColorBlack);
+        gfx.drawRect(cardX, cardY, cardW, cardH, kColorBlack);
       }
 
-      drawLauncherIcon(gfx, cardX + 18, y + 15, 56, item.icon, item.title[0]);
+      const int16_t iconSz = land ? 50 : 56;
+      drawLauncherIcon(gfx, cardX + 16, cardY + (cardH - iconSz) / 2, iconSz, item.icon, item.title[0]);
 
-      const int16_t tx = cardX + 88;
-      const int16_t ty = y + (cardH - 16) / 2;
+      const int16_t tx = cardX + 28 + iconSz;
+      const int16_t ty = cardY + (cardH - 16) / 2;
       gfx.setTextColor(kColorBlack);
       gfx.setTextSize(2);
       gfx.setCursor(tx, ty);
@@ -636,20 +758,23 @@ void drawLauncher(BoardHal& board) {
         gfx.print(item.badge);
       }
 
-      registerRectHitBox(cardX, y, cardW, cardH, static_cast<int>(i));
-      y += cardH + gap;
+      registerRectHitBox(cardX, cardY, cardW, cardH, static_cast<int>(i));
     }
   } else {
-    // Thumbnail Grid (2 columns x 3 rows)
-    const int16_t gapX  = 16;
-    const int16_t gapY  = 14;
-    const int16_t tileW = (w - 36 - gapX) / 2;
-    const int16_t tileH = 186;
+    // Thumbnail Grid (4x2 in landscape, 2x3 in portrait; height fits availH dynamically)
+    const int16_t cols  = land ? 4 : 2;
+    const int16_t rows  = land ? 2 : 3;
+    const int16_t gapX  = land ? 14 : 16;
+    const int16_t gapY  = land ? 12 : 14;
+    const int16_t tileW = (w - 36 - (cols - 1) * gapX) / cols;
+    int16_t tileH = (availH - (rows - 1) * gapY) / rows;
+    if (tileH > (land ? 168 : 186)) tileH = land ? 168 : 186;
+    if (tileH < 96) tileH = 96;
 
     for (size_t i = pageStart; i < pageEnd; ++i) {
       const size_t slot = i - pageStart;
-      const int16_t col = static_cast<int16_t>(slot % 2);
-      const int16_t row = static_cast<int16_t>(slot / 2);
+      const int16_t col = static_cast<int16_t>(slot % static_cast<size_t>(cols));
+      const int16_t row = static_cast<int16_t>(slot / static_cast<size_t>(cols));
       const int16_t tx  = 16 + col * (tileW + gapX);
       const int16_t ty  = y + row * (tileH + gapY);
       const LauncherItem item = getLauncherItem(i);
@@ -666,13 +791,13 @@ void drawLauncher(BoardHal& board) {
         gfx.drawRect(tx, ty, tileW, tileH, kColorBlack);
       }
 
-      const int16_t iconSz = 80;
-      const int16_t topPad = (tileH - (iconSz + 18 + 16)) / 2;
+      const int16_t iconSz = land ? 64 : 80;
+      const int16_t topPad = (tileH - (iconSz + 14 + 16)) / 2;
       drawLauncherIcon(gfx, tx + (tileW - iconSz) / 2, ty + topPad, iconSz,
                        item.icon, item.title[0]);
 
       gfx.setTextColor(kColorBlack);
-      drawTruncatedCentered(gfx, tx + tileW / 2, ty + topPad + iconSz + 18, tileW - 16,
+      drawTruncatedCentered(gfx, tx + tileW / 2, ty + topPad + iconSz + 14, tileW - 12,
                             item.title, 2);
 
       registerRectHitBox(tx, ty, tileW, tileH, static_cast<int>(i));
@@ -680,14 +805,14 @@ void drawLauncher(BoardHal& board) {
   }
 
   drawFooter(board,
-             (pageCount > 1) ? "Tap item | Swipe L/R: page" : "Tap item or UP/DN + OK",
+             (pageCount > 1) ? "Tap item | Swipe U/D: page" : "Tap item or UP/DN + OK",
              "Hold UP: clear  OK: power menu");
 }
 
 // --- Settings Screen (Grouped) ---
 
 constexpr size_t kSettingsItemCount      = 9;
-constexpr size_t kDisplayItemCount       = 3;
+constexpr size_t kDisplayItemCount       = 5;
 constexpr size_t kSleepPowerItemCount    = 3;
 
 void drawSettings(BoardHal& board) {
@@ -695,20 +820,22 @@ void drawSettings(BoardHal& board) {
   board.clearBuffer();
   drawHeader(board, "Settings");
 
-  int16_t y = 76;
+  const MenuRow rows[] = {
+      {"Display & UI",  ">", 0},
+      {"Sleep & Power", ">", 1},
+      {"Date & Time",   ">", 2},
+      {"Profiles",      ">", 3},
+      {"Wi-Fi",         ">", 4},
+      {"Apps",          ">", 5},
+      {"Rescan SD",     board.isSdMounted() ? "OK" : "Mount", 6},
+      {"Device Info",   ">", 7},
+      {"Back",          "<", 8},
+  };
+  drawScrollableRows(board, 72, rows, 9);
 
-  y += drawRow(board, y, "Display & UI", ">", g_selected_idx == 0, 0) + kRowGap;
-  y += drawRow(board, y, "Sleep & Power", ">", g_selected_idx == 1, 1) + kRowGap;
-  y += drawRow(board, y, "Date & Time", ">", g_selected_idx == 2, 2) + kRowGap;
-  y += drawRow(board, y, "Profiles", ">", g_selected_idx == 3, 3) + kRowGap;
-  y += drawRow(board, y, "Wi-Fi", ">", g_selected_idx == 4, 4) + kRowGap;
-  y += drawRow(board, y, "Apps", ">", g_selected_idx == 5, 5) + kRowGap;
-  y += drawRow(board, y, "Rescan SD", board.isSdMounted() ? "OK" : "Mount",
-               g_selected_idx == 6, 6) + kRowGap;
-  y += drawRow(board, y, "Device Info", ">", g_selected_idx == 7, 7) + kRowGap;
-  drawRow(board, y, "Back", "<", g_selected_idx == 8, 8);
-
-  drawFooter(board, "Tap / OK: open", "Swipe right / Hold UP: back");
+  drawFooter(board,
+             (9 > g_last_list_visible) ? "Tap: open | Swipe U/D: scroll" : "Tap / OK: open",
+             "Swipe right / Hold UP: back");
 }
 
 void drawDisplaySettings(BoardHal& board) {
@@ -718,11 +845,14 @@ void drawDisplaySettings(BoardHal& board) {
 
   int16_t y = 84;
 
-  y += drawRow(board, y, "Launcher UI", SettingsStore::launcherModeLabel(g_settings.launcher_mode),
-               g_selected_idx == 0, 0) + kRowGap;
-  y += drawRow(board, y, "Font Size", SettingsStore::fontSizeLabel(g_settings.font_size_preset),
-               g_selected_idx == 1, 1) + kRowGap;
-  drawRow(board, y, "Back", "<", g_selected_idx == 2, 2);
+  const MenuRow rows[] = {
+      {"Launcher UI",  SettingsStore::launcherModeLabel(g_settings.launcher_mode), 0},
+      {"Display Size", SettingsStore::displaySizeLabel(g_settings.display_size_preset), 1},
+      {"Font Size",    SettingsStore::fontSizeLabel(g_settings.font_size_preset), 2},
+      {"Rotation",     SettingsStore::rotationModeLabel(g_settings.rotation_mode), 3},
+      {"Back",         "<", 4},
+  };
+  drawScrollableRows(board, 72, rows, 5);
 
   drawFooter(board, "Tap / OK: change", "Swipe right / Hold UP: back");
 }
@@ -780,18 +910,21 @@ void drawClockSettings(BoardHal& board) {
   }
   y += 74;
 
-  y += drawRow(board, y, "Timezone", tzBuf, g_selected_idx == 0, 0) + kRowGap;
-  y += drawRow(board, y, "Clock Format", g_settings.use_24h_clock ? "24-hour" : "12-hour",
-               g_selected_idx == 1, 1) + kRowGap;
-  y += drawRow(board, y, "Sync NTP (Wi-Fi)", g_settings.wifi_ssid[0] ? "Sync" : "No Wi-Fi",
-               g_selected_idx == 2, 2) + kRowGap;
-  y += drawRow(board, y, "Adjust +1 Hour", "+1h", g_selected_idx == 3, 3) + kRowGap;
-  y += drawRow(board, y, "Adjust -1 Hour", "-1h", g_selected_idx == 4, 4) + kRowGap;
-  y += drawRow(board, y, "Adjust +1 Min", "+1m", g_selected_idx == 5, 5) + kRowGap;
-  y += drawRow(board, y, "Adjust -1 Min", "-1m", g_selected_idx == 6, 6) + kRowGap;
-  drawRow(board, y, "Back", "<", g_selected_idx == 7, 7);
+  const MenuRow rows[] = {
+      {"Timezone",         tzBuf, 0},
+      {"Clock Format",     g_settings.use_24h_clock ? "24-hour" : "12-hour", 1},
+      {"Sync NTP (Wi-Fi)", g_settings.wifi_ssid[0] ? "Sync" : "No Wi-Fi", 2},
+      {"Adjust +1 Hour",   "+1h", 3},
+      {"Adjust -1 Hour",   "-1h", 4},
+      {"Adjust +1 Min",    "+1m", 5},
+      {"Adjust -1 Min",    "-1m", 6},
+      {"Back",             "<",   7},
+  };
+  drawScrollableRows(board, y, rows, 8);
 
-  drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
+  drawFooter(board,
+             (8 > g_last_list_visible) ? "Tap: select | Swipe U/D: scroll" : "Tap / OK: select",
+             "Swipe right / Hold UP: back");
 }
 
 void syncClockFromWifi(BoardHal& board) {
@@ -838,40 +971,22 @@ void drawWallpaperSettings(BoardHal& board) {
   board.clearBuffer();
   drawHeader(board, "Sleep Wallpaper");
 
-  int16_t y = 76;
-  const int16_t lineStep = uiLineStep();
-
-  y += drawRow(board, y, "Style", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper),
-               g_selected_idx == 0, 0) + kRowGap;
-  y += drawRow(board, y, "Preview", "View", g_selected_idx == 1, 1) + kRowGap + 6;
-
-  gfx.setTextSize(uiTextSize());
-  gfx.setCursor(16, y);
-  gfx.print("SD /wallpapers/");
-  y += lineStep;
-
-  if (g_wallpaper_count == 0) {
-    const int16_t boxH = lineStep + 22;
-    gfx.drawRect(16, y, w - 32, boxH, kColorBlack);
-    gfx.setCursor(28, y + 11);
-    gfx.print(board.isSdMounted() ? "No images in /wallpapers/" : "No microSD card");
-    y += boxH + 12;
-  } else {
-    for (size_t i = 0; i < g_wallpaper_count; ++i) {
-      const size_t idx = 2 + i;
-      const bool isActive =
-          (g_settings.sleep_wallpaper == SleepWallpaperStyle::Custom) &&
-          (std::strcmp(g_settings.sleep_wallpaper_file, g_wallpapers[i].name) == 0);
-      y += drawRow(board, y, g_wallpapers[i].name, isActive ? "*" : "",
-                   g_selected_idx == idx, idx) + kRowGap;
-    }
-    y += 4;
+  MenuRow rows[2 + kMaxWallpapers + 1];
+  size_t count = 0;
+  rows[count++] = MenuRow{"Style", SettingsStore::wallpaperLabel(g_settings.sleep_wallpaper), 0};
+  rows[count++] = MenuRow{"Preview", "View", 1};
+  for (size_t i = 0; i < g_wallpaper_count; ++i) {
+    const bool isActive =
+        (g_settings.sleep_wallpaper == SleepWallpaperStyle::Custom) &&
+        (std::strcmp(g_settings.sleep_wallpaper_file, g_wallpapers[i].name) == 0);
+    rows[count++] = MenuRow{g_wallpapers[i].name, isActive ? "*" : "", 2 + i};
   }
+  rows[count++] = MenuRow{"Back", "<", 2 + g_wallpaper_count};
+  drawScrollableRows(board, 72, rows, count);
 
-  const size_t backIdx = 2 + g_wallpaper_count;
-  drawRow(board, y, "Back", "<", g_selected_idx == backIdx, backIdx);
-
-  drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
+  drawFooter(board,
+             (count > g_last_list_visible) ? "Tap: select | Swipe U/D: scroll" : "Tap / OK: select",
+             "Swipe right / Hold UP: back");
 }
 
 // --- Device Info Screen ---
@@ -885,15 +1000,25 @@ void drawDeviceInfo(BoardHal& board) {
   board.clearBuffer();
   drawHeader(board, "Device Info");
 
-  int16_t y = 76;
-  const uint8_t sz = uiTextSize();
-  const int16_t step = uiLineStep();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+  const bool land = isLandscape(board);
+  const uint8_t sz = land ? 2 : uiTextSize();
+  const int16_t step = land ? 30 : uiLineStep();
+  int16_t y = 72;
+  size_t lineIdx = 0;
   char buf[80];
   auto line = [&](const char* txt) {
     gfx.setTextSize(sz);
-    gfx.setCursor(20, y);
+    if (land) {
+      const int16_t colX = (lineIdx < 7) ? 20 : (w / 2 + 12);
+      const int16_t colY = 72 + static_cast<int16_t>((lineIdx % 7) * step);
+      gfx.setCursor(colX, colY);
+    } else {
+      gfx.setCursor(20, y);
+      y += step;
+    }
     gfx.print(txt);
-    y += step;
+    ++lineIdx;
   };
 
   std::snprintf(buf, sizeof(buf), "FW:      %s (%s)",
@@ -947,11 +1072,16 @@ void drawDeviceInfo(BoardHal& board) {
   line(buf);
 
   if (board.isImuReady()) {
-    board.setImuEnabled(true);
-    delay(15);  // Wait for first 104 Hz sample after wake from standby
+    const bool keepImu = (g_settings.rotation_mode == RotationMode::Auto);
+    if (!keepImu) {
+      board.setImuEnabled(true);
+      delay(15);  // Wait for first 104 Hz sample after wake from standby
+    }
     ImuSample imu{};
     const bool ok = board.readImu(imu);
-    board.setImuEnabled(false);
+    if (!keepImu) {
+      board.setImuEnabled(false);
+    }
     if (ok && imu.valid) {
       std::snprintf(buf, sizeof(buf), "IMU:     %.2f, %.2f, %.2f g",
                     static_cast<double>(imu.ax),
@@ -972,10 +1102,8 @@ void drawDeviceInfo(BoardHal& board) {
   std::snprintf(buf, sizeof(buf), "Clock:   %s (%s)", dtBuf, tzBuf);
   line(buf);
 
-  const int16_t w = static_cast<int16_t>(board.screenWidth());
-  const int16_t h = static_cast<int16_t>(board.screenHeight());
-  const int16_t btnY = h - 72 - 64;
-  const int16_t btnH = 48;
+  const int16_t btnH = 44;
+  const int16_t btnY = contentBottomY(board) - btnH - 4;
   const int16_t btnW = (w - 32 - 12) / 2;
   auto drawInfoBtn = [&](int16_t bx, const char* label, int hitId) {
     gfx.drawRect(bx, btnY, btnW, btnH, kColorBlack);
@@ -996,7 +1124,10 @@ void drawDeviceInfo(BoardHal& board) {
 
 // --- Reusable Full-List Option Picker ---
 
-constexpr size_t   kPickerPerPage = 8;
+size_t pickerPerPage(BoardHal& board) {
+  const size_t n = rowsPerPage(board, 70, 56);
+  return (n > 8) ? 8 : n;
+}
 constexpr int16_t  kTzPresets[]   = {
     -720, -660, -600, -540, -480, -420, -360, -300, -240, -180, -120, -60,
     0, 60, 120, 180, 240, 300, 330, 360, 420, 480, 540, 570, 600, 630, 660, 720, 780, 840};
@@ -1005,7 +1136,9 @@ constexpr uint16_t kTimeoutPresets[] = {60, 180, 300, 600, 0};
 size_t pickerOptionCount(PickerKind kind) {
   switch (kind) {
     case PickerKind::LauncherMode:   return 3;
+    case PickerKind::DisplaySize:    return 3;
     case PickerKind::FontSize:       return 3;
+    case PickerKind::Rotation:       return 5;
     case PickerKind::Timeout:        return sizeof(kTimeoutPresets) / sizeof(kTimeoutPresets[0]);
     case PickerKind::WallpaperStyle: return 5;
     case PickerKind::Timezone:       return sizeof(kTzPresets) / sizeof(kTzPresets[0]);
@@ -1017,7 +1150,9 @@ size_t pickerOptionCount(PickerKind kind) {
 const char* pickerTitle(PickerKind kind) {
   switch (kind) {
     case PickerKind::LauncherMode:   return "Launcher UI";
+    case PickerKind::DisplaySize:    return "Display Size";
     case PickerKind::FontSize:       return "Font Size";
+    case PickerKind::Rotation:       return "Screen Rotation";
     case PickerKind::Timeout:        return "Sleep Timeout";
     case PickerKind::WallpaperStyle: return "Wallpaper Style";
     case PickerKind::Timezone:       return "Timezone";
@@ -1030,10 +1165,16 @@ size_t pickerCurrentIndex(PickerKind kind) {
   switch (kind) {
     case PickerKind::LauncherMode:
       return static_cast<size_t>(g_settings.launcher_mode);
+    case PickerKind::DisplaySize:
+      return (g_settings.display_size_preset >= 1 && g_settings.display_size_preset <= 3)
+                 ? static_cast<size_t>(g_settings.display_size_preset - 1)
+                 : 1;
     case PickerKind::FontSize:
       return (g_settings.font_size_preset >= 1 && g_settings.font_size_preset <= 3)
                  ? static_cast<size_t>(g_settings.font_size_preset - 1)
                  : 1;
+    case PickerKind::Rotation:
+      return static_cast<size_t>(g_settings.rotation_mode);
     case PickerKind::Timeout:
       for (size_t i = 0; i < pickerOptionCount(kind); ++i) {
         if (kTimeoutPresets[i] == g_settings.sleep_timeout_sec) return i;
@@ -1059,9 +1200,17 @@ void pickerOptionLabel(PickerKind kind, size_t idx, char* buf, size_t len) {
       std::snprintf(buf, len, "%s",
                     SettingsStore::launcherModeLabel(static_cast<LauncherViewMode>(idx)));
       break;
+    case PickerKind::DisplaySize:
+      std::snprintf(buf, len, "%s",
+                    SettingsStore::displaySizeLabel(static_cast<uint8_t>(idx + 1)));
+      break;
     case PickerKind::FontSize:
       std::snprintf(buf, len, "%s",
                     SettingsStore::fontSizeLabel(static_cast<uint8_t>(idx + 1)));
+      break;
+    case PickerKind::Rotation:
+      std::snprintf(buf, len, "%s",
+                    SettingsStore::rotationModeLabel(static_cast<RotationMode>(idx)));
       break;
     case PickerKind::Timeout: {
       const uint16_t s = kTimeoutPresets[idx];
@@ -1094,10 +1243,27 @@ void applyPickerSelection(PickerKind kind, size_t idx) {
       g_settings.launcher_mode = static_cast<LauncherViewMode>(idx);
       SettingsStore::save(g_settings);
       break;
+    case PickerKind::DisplaySize:
+      g_settings.display_size_preset = static_cast<uint8_t>(idx + 1);
+      SettingsStore::save(g_settings);
+      AppRuntime::syncSettings(g_settings);
+      break;
     case PickerKind::FontSize:
       g_settings.font_size_preset = static_cast<uint8_t>(idx + 1);
       SettingsStore::save(g_settings);
       AppRuntime::syncSettings(g_settings);
+      break;
+    case PickerKind::Rotation:
+      g_settings.rotation_mode = static_cast<RotationMode>(idx);
+      SettingsStore::save(g_settings);
+      if (g_settings.rotation_mode == RotationMode::Auto) {
+        getBoard().setAutoRotation(true);
+        getBoard().setImuEnabled(true);
+      } else {
+        getBoard().setAutoRotation(false);
+        getBoard().setImuEnabled(false);
+        getBoard().setRotation(static_cast<uint8_t>(g_settings.rotation_mode));
+      }
       break;
     case PickerKind::Timeout:
       g_settings.sleep_timeout_sec = kTimeoutPresets[idx];
@@ -1247,10 +1413,11 @@ void drawOptionPicker(BoardHal& board) {
     g_selected_idx = 0;
   }
 
-  const size_t pageCount = (total + kPickerPerPage - 1) / kPickerPerPage;
-  const size_t curPage   = g_selected_idx / kPickerPerPage;
-  const size_t pageStart = curPage * kPickerPerPage;
-  const size_t pageEnd   = (pageStart + kPickerPerPage < total) ? (pageStart + kPickerPerPage) : total;
+  const size_t perPage   = pickerPerPage(board);
+  const size_t pageCount = (total + perPage - 1) / perPage;
+  const size_t curPage   = g_selected_idx / perPage;
+  const size_t pageStart = curPage * perPage;
+  const size_t pageEnd   = (pageStart + perPage < total) ? (pageStart + perPage) : total;
 
   clearHitBoxes();
   board.clearBuffer();
@@ -1271,8 +1438,8 @@ void drawOptionPicker(BoardHal& board) {
     y += drawRow(board, y, label, (i == activeIdx) ? "*" : "", g_selected_idx == i, i) + kRowGap;
   }
 
-  const int16_t barY = static_cast<int16_t>(board.screenHeight()) - 132;
   const int16_t btnH = 44;
+  const int16_t barY = contentBottomY(board) - btnH - 4;
 
   if (hasPreview) {
     const int16_t previewY = y + 8;
@@ -1441,18 +1608,19 @@ void drawWifiSettings(BoardHal& board) {
   }
   y += 78;
 
-  y += drawRow(board, y, "Scan Networks", ">", g_selected_idx == 0, 0) + kRowGap;
-  y += drawRow(board, y, "Saved Networks", ">", g_selected_idx == 1, 1) + kRowGap;
-  y += drawRow(board, y, "Keep Wi-Fi On", g_settings.keep_wifi_on ? "ON" : "OFF",
-               g_selected_idx == 2, 2) + kRowGap;
-  y += drawRow(board, y, "Bluetooth (BLE)",
-               !g_settings.ble_enabled ? "OFF"
-                   : (BleService::isConnected() ? "Connected" : "ON"),
-               g_selected_idx == 3, 3) + kRowGap;
-  y += drawRow(board, y, "Connect Mode (Web UI)", ">", g_selected_idx == 4, 4) + kRowGap;
-  drawRow(board, y, "Back", "<", g_selected_idx == 5, 5);
+  const MenuRow rows[] = {
+      {"Scan Networks",         ">", 0},
+      {"Saved Networks",        ">", 1},
+      {"Keep Wi-Fi On",         g_settings.keep_wifi_on ? "ON" : "OFF", 2},
+      {"Bluetooth (BLE)",       !g_settings.ble_enabled ? "OFF" : (BleService::isConnected() ? "Connected" : "ON"), 3},
+      {"Connect Mode (Web UI)", ">", 4},
+      {"Back",                  "<", 5},
+  };
+  drawScrollableRows(board, y, rows, 6);
 
-  drawFooter(board, "Tap / OK: select", "Swipe right / Hold UP: back");
+  drawFooter(board,
+             (6 > g_last_list_visible) ? "Tap: select | Swipe U/D: scroll" : "Tap / OK: select",
+             "Swipe right / Hold UP: back");
 }
 
 size_t wifiSavedItemCount() {
@@ -1575,30 +1743,49 @@ void drawWifiScan(BoardHal& board) {
 
   int16_t y = 72;
 
+  MenuRow rows[kMaxWifiNetworks + 2];
+  size_t count = 0;
+  for (size_t i = 0; i < g_wifi_count; ++i) {
+    rows[count++] = MenuRow{g_wifi_list[i].ssid, "", i};
+  }
+  rows[count++] = MenuRow{"Rescan", ">", g_wifi_count};
+  rows[count++] = MenuRow{"Back", "<", g_wifi_count + 1};
+
+  const int16_t botY = contentBottomY(board);
+  const size_t visible = rowsPerPage(board, y);
+  const size_t start = scrollWindowStart(g_selected_idx, count, visible);
+  const size_t end = (start + visible < count) ? (start + visible) : count;
+  g_last_list_total = count;
+  g_last_list_visible = visible;
+
   if (g_wifi_count == 0) {
     gfx.drawRect(16, y, w - 32, 52, kColorBlack);
     gfx.setTextColor(kColorBlack);
     gfx.setTextSize(2);
     gfx.setCursor(28, y + 18);
     gfx.print("No 2.4 GHz networks found.");
-    y += 66;
-  } else {
-    for (size_t i = 0; i < g_wifi_count; ++i) {
-      const int16_t rh = drawRow(board, y, g_wifi_list[i].ssid, "", g_selected_idx == i, i, 76);
+    y += 62;
+  }
+
+  for (size_t i = start; i < end; ++i) {
+    if (y + uiRowHeight() > botY) break;
+    if (rows[i].idx < g_wifi_count) {
+      const int16_t rh = drawRow(board, y, rows[i].left, "", g_selected_idx == rows[i].idx, rows[i].idx, 76);
       const int16_t cy = y + rh / 2;
-      drawWifiSignalBars(gfx, w - 50, cy + 8, g_wifi_list[i].rssi);
-      if (!g_wifi_list[i].is_open) {
+      drawWifiSignalBars(gfx, w - 50, cy + 8, g_wifi_list[rows[i].idx].rssi);
+      if (!g_wifi_list[rows[i].idx].is_open) {
         drawKeyIcon(gfx, w - 84, cy);
       }
       y += rh + kRowGap;
+    } else {
+      y += drawRow(board, y, rows[i].left, rows[i].right, g_selected_idx == rows[i].idx, rows[i].idx) + kRowGap;
     }
-    y += 6;
   }
+  drawScrollbar(board, 72, botY, count, start, visible);
 
-  y += drawRow(board, y, "Rescan", ">", g_selected_idx == g_wifi_count, g_wifi_count) + kRowGap;
-  drawRow(board, y, "Back", "<", g_selected_idx == g_wifi_count + 1, g_wifi_count + 1);
-
-  drawFooter(board, "Tap network to connect", "Swipe right / Hold UP: back");
+  drawFooter(board,
+             (count > visible) ? "Tap: connect | Swipe U/D: scroll" : "Tap network to connect",
+             "Swipe right / Hold UP: back");
 }
 
 // --- Apps Settings & Uninstall Screens ---
@@ -1625,28 +1812,21 @@ void drawAppSettings(BoardHal& board) {
   board.clearBuffer();
   drawHeader(board, "Apps");
 
-  int16_t y = 76;
-  if (g_registry.count() == 0) {
-    gfx.drawRect(16, y, w - 32, 52, kColorBlack);
-    gfx.setTextColor(kColorBlack);
-    gfx.setTextSize(2);
-    gfx.setCursor(28, y + 18);
-    gfx.print(board.isSdMounted() ? "No apps installed." : "No microSD card.");
-    y += 66;
-  } else {
-    char verBuf[24];
-    for (size_t i = 0; i < g_registry.count(); ++i) {
-      const AppEntry& app = g_registry.at(i);
-      formatAppVersion(app.version, verBuf, sizeof(verBuf));
-      y += drawRow(board, y, app.name, app.compatible ? verBuf : "!", g_selected_idx == i, i) + kRowGap;
-    }
-    y += 8;
+  static char verBufs[20][24];
+  MenuRow rows[21];
+  size_t count = 0;
+  for (size_t i = 0; i < g_registry.count() && count < 20; ++i) {
+    const AppEntry& app = g_registry.at(i);
+    formatAppVersion(app.version, verBufs[count], sizeof(verBufs[count]));
+    rows[count] = MenuRow{app.name, app.compatible ? verBufs[count] : "!", i};
+    ++count;
   }
+  rows[count++] = MenuRow{"Back", "<", g_registry.count()};
+  drawScrollableRows(board, 72, rows, count);
 
-  const size_t backIdx = g_registry.count();
-  drawRow(board, y, "Back", "<", g_selected_idx == backIdx, backIdx);
-
-  drawFooter(board, "Tap app for info / remove", "Swipe right / Hold UP: back");
+  drawFooter(board,
+             (count > g_last_list_visible) ? "Tap: info | Swipe U/D: scroll" : "Tap app for info / remove",
+             "Swipe right / Hold UP: back");
 }
 
 constexpr size_t kAppDetailItemCount = 2;  // Remove App, Back
@@ -1840,6 +2020,8 @@ bool showConfirmDialog(BoardHal& board, const char* title,
 }
 
 void renderCurrentScreen(BoardHal& board, bool forceFull = false) {
+  g_last_list_total = 0;
+  g_last_list_visible = 1;
   switch (g_screen) {
     case OsScreen::Settings:           drawSettings(board);           break;
     case OsScreen::DisplaySettings:    drawDisplaySettings(board);    break;
@@ -1907,7 +2089,33 @@ void enterBaseOsRestart(BoardHal& board) {
   ESP.restart();
 }
 
+void showLoadingPopup(BoardHal& board, const char* title, const char* subtitle) {
+  Adafruit_GFX& gfx = board.gfx();
+  const int16_t w = static_cast<int16_t>(board.screenWidth());
+  const int16_t h = static_cast<int16_t>(board.screenHeight());
+  const int16_t boxW = (w >= 400) ? 300 : static_cast<int16_t>(w - 64);
+  const int16_t boxH = 98;
+  const int16_t bx = (w - boxW) / 2;
+  const int16_t by = (h - boxH) / 2;
+
+  gfx.fillRect(bx + 4, by + 4, boxW, boxH, kColorBlack);
+  gfx.fillRect(bx, by, boxW, boxH, kColorWhite);
+  gfx.drawRect(bx, by, boxW, boxH, kColorBlack);
+  gfx.drawRect(bx + 2, by + 2, boxW - 4, boxH - 4, kColorBlack);
+
+  gfx.setTextColor(kColorBlack);
+  gfx.setTextWrap(false);
+  drawTruncatedCentered(gfx, bx + boxW / 2, by + 22, boxW - 24, title ? title : "Loading...", 3);
+  if (subtitle != nullptr && subtitle[0] != '\0') {
+    drawTruncatedCentered(gfx, bx + boxW / 2, by + 58, boxW - 24, subtitle, 2);
+  }
+  board.refresh(false);
+}
+
 void launchAppAndReturn(BoardHal& board, const AppEntry& app, PbWakeReason wakeReason) {
+  if (wakeReason == PB_WAKE_LAUNCH) {
+    showLoadingPopup(board, "Loading...", app.name);
+  }
   BleService::stop();
   const AppRunResult res = AppRuntime::runApp(app, wakeReason);
   if (!res.launched && res.error_msg[0] != '\0') {
@@ -2062,10 +2270,18 @@ void handleEvent(BoardHal& board, LogicalEvent ev) {
           forceFull = true;
           break;
         case 1:
-          openOptionPicker(PickerKind::FontSize, OsScreen::DisplaySettings, 1);
+          openOptionPicker(PickerKind::DisplaySize, OsScreen::DisplaySettings, 1);
           forceFull = true;
           break;
         case 2:
+          openOptionPicker(PickerKind::FontSize, OsScreen::DisplaySettings, 2);
+          forceFull = true;
+          break;
+        case 3:
+          openOptionPicker(PickerKind::Rotation, OsScreen::DisplaySettings, 3);
+          forceFull = true;
+          break;
+        case 4:
           g_screen = OsScreen::Settings;
           g_selected_idx = 0;
           forceFull = true;
@@ -2555,30 +2771,45 @@ void handleTouch(BoardHal& board, const TouchEvent& tev) {
   if (g_screen == OsScreen::OptionPicker &&
       (tev.gesture == TouchGesture::SwipeLeft || tev.gesture == TouchGesture::SwipeRight)) {
     const size_t total = pickerOptionCount(g_picker_kind);
-    const size_t pageCount = (total + kPickerPerPage - 1) / kPickerPerPage;
+    const size_t perPage = pickerPerPage(board);
+    const size_t pageCount = (total + perPage - 1) / perPage;
     if (pageCount > 1) {
-      const size_t curPage = g_selected_idx / kPickerPerPage;
+      const size_t curPage = g_selected_idx / perPage;
       const size_t nextPage = (tev.gesture == TouchGesture::SwipeLeft)
                                   ? ((curPage + 1) % pageCount)
                                   : ((curPage == 0) ? (pageCount - 1) : (curPage - 1));
-      g_selected_idx = nextPage * kPickerPerPage;
+      g_selected_idx = nextPage * perPage;
       renderCurrentScreen(board, false);
       return;
     }
   }
 
+  if ((tev.gesture == TouchGesture::SwipeUp || tev.gesture == TouchGesture::SwipeDown) &&
+      g_last_list_total > g_last_list_visible && g_last_list_visible > 0) {
+    if (tev.gesture == TouchGesture::SwipeUp) {
+      const size_t next = g_selected_idx + g_last_list_visible;
+      g_selected_idx = (next < g_last_list_total) ? next : (g_last_list_total - 1);
+    } else {
+      g_selected_idx = (g_selected_idx > g_last_list_visible)
+                           ? (g_selected_idx - g_last_list_visible)
+                           : 0;
+    }
+    renderCurrentScreen(board, false);
+    return;
+  }
+
   if (g_screen == OsScreen::Launcher &&
       g_settings.launcher_mode != LauncherViewMode::List &&
-      (tev.gesture == TouchGesture::SwipeLeft || tev.gesture == TouchGesture::SwipeRight)) {
-    constexpr size_t kPerPage = 6;
+      (tev.gesture == TouchGesture::SwipeUp || tev.gesture == TouchGesture::SwipeDown)) {
     const size_t total = launcherItemCount();
-    const size_t pageCount = (total + kPerPage - 1) / kPerPage;
+    const size_t perPage = launcherPerPage(board, 72);
+    const size_t pageCount = (total + perPage - 1) / perPage;
     if (pageCount > 1) {
-      const size_t curPage = g_selected_idx / kPerPage;
-      const size_t nextPage = (tev.gesture == TouchGesture::SwipeLeft)
+      const size_t curPage = g_selected_idx / perPage;
+      const size_t nextPage = (tev.gesture == TouchGesture::SwipeUp)
                                   ? ((curPage + 1) % pageCount)
                                   : ((curPage == 0) ? (pageCount - 1) : (curPage - 1));
-      g_selected_idx = nextPage * kPerPage;
+      g_selected_idx = nextPage * perPage;
       renderCurrentScreen(board, false);
     }
     return;
@@ -2619,12 +2850,13 @@ void handleTouch(BoardHal& board, const TouchEvent& tev) {
     }
     if (hitIdx == kHitPickerPrev || hitIdx == kHitPickerNext) {
       const size_t total = pickerOptionCount(g_picker_kind);
-      const size_t pageCount = (total + kPickerPerPage - 1) / kPickerPerPage;
-      const size_t curPage = g_selected_idx / kPickerPerPage;
+      const size_t perPage = pickerPerPage(board);
+      const size_t pageCount = (total + perPage - 1) / perPage;
+      const size_t curPage = g_selected_idx / perPage;
       const size_t nextPage = (hitIdx == kHitPickerNext)
                                   ? ((curPage + 1) % pageCount)
                                   : ((curPage == 0) ? (pageCount - 1) : (curPage - 1));
-      g_selected_idx = nextPage * kPickerPerPage;
+      g_selected_idx = nextPage * perPage;
       renderCurrentScreen(board, false);
       return;
     }
@@ -2661,6 +2893,13 @@ void setup() {
   OtaUpdater::markBootValidIfPending();
 
   SettingsStore::load(g_settings);
+  if (g_settings.rotation_mode == RotationMode::Auto) {
+    board.setAutoRotation(true);
+    board.setImuEnabled(true);
+  } else {
+    board.setAutoRotation(false);
+    board.setRotation(static_cast<uint8_t>(g_settings.rotation_mode));
+  }
   const bool hadCrashLoop = BootGuard::checkCrashLoop();
 
   if (board.mountSd()) {
@@ -2764,6 +3003,14 @@ void loop() {
   if (board.isTouchPressed()) {
     board.setPowerSaving(false);
     g_last_act_ms = millis();
+  }
+
+  // Check IMU auto-rotation when enabled.
+  if (g_settings.rotation_mode == RotationMode::Auto && board.updateAutoRotation(true)) {
+    board.setPowerSaving(false);
+    renderCurrentScreen(board, true);
+    g_last_act_ms = millis();
+    return;
   }
 
   // Keep the header clock fresh when the minute rolls over on Launcher.
