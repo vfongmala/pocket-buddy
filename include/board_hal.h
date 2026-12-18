@@ -120,6 +120,15 @@ class BoardHal {
   virtual uint32_t    capabilities() const = 0;
   virtual uint16_t    screenWidth() const = 0;
   virtual uint16_t    screenHeight() const = 0;
+  virtual uint8_t     rotation() const { return 0; }
+  virtual void        setRotation(uint8_t rot) { (void)rot; }
+  virtual void        setAutoRotation(bool enabled) { (void)enabled; }
+  virtual bool        isAutoRotationEnabled() const { return false; }
+  virtual bool        updateAutoRotation(bool enabled) {
+    (void)enabled;
+    return false;
+  }
+  bool                updateAutoRotation() { return updateAutoRotation(isAutoRotationEnabled()); }
 
   // Display (Phase 1A exposes Adafruit_GFX; Phase 1B wraps behind HostApi).
   virtual Adafruit_GFX& gfx() = 0;

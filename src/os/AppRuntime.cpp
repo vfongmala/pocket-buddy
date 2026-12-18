@@ -44,6 +44,7 @@ PbNetApi              g_net_api     = {};
 PbSleepCallback       g_sleep_cb    = nullptr;
 void*                 g_sleep_ctx   = nullptr;
 uint32_t              g_app_idle_ms = 0;
+bool                  g_app_locked_rotation = false;
 
 uint16_t toGfxColor(PbColor c) {
   return (c == PB_COLOR_BLACK) ? kColorBlack : kColorWhite;
@@ -218,6 +219,16 @@ PbEvent api_poll_event(void) {
     return PB_EVENT_NONE;
   }
   checkSerialTransferExit();
+  if (!g_app_locked_rotation && g_settings != nullptr &&
+      g_settings->rotation_mode == RotationMode::Auto) {
+    if (g_board->updateAutoRotation(true)) {
+      g_host_api.screen_width  = g_board->screenWidth();
+      g_host_api.screen_height = g_board->screenHeight();
+      g_board->setPowerSaving(false);
+      g_app_idle_ms = millis();
+      return PB_EVENT_ROTATED;
+    }
+  }
   const LogicalEvent ev = g_board->pollEvent();
   if (ev != LogicalEvent::None) {
     g_app_idle_ms = millis();
@@ -367,6 +378,10 @@ PbEvent api_wait_event(uint32_t timeout_ms) {
     g_board->setPowerSaving(idle && WiFi.getMode() == WIFI_OFF);
 
     uint32_t waitSlice = Serial ? 50u : 250u;
+    if (!g_app_locked_rotation && g_settings != nullptr &&
+        g_settings->rotation_mode == RotationMode::Auto && waitSlice > 200u) {
+      waitSlice = 200u;
+    }
     if (touchDown && waitSlice > 10u) {
       waitSlice = 10u;
     }
@@ -556,6 +571,20 @@ void api_buzzer_stop(void) {
   }
 }
 
+uint8_t api_get_rotation(void) {
+  return (g_board != nullptr) ? g_board->rotation() : 0;
+}
+
+void api_set_rotation(uint8_t rot) {
+  if (g_board == nullptr) {
+    return;
+  }
+  g_app_locked_rotation = true;
+  g_board->setRotation(rot);
+  g_host_api.screen_width  = g_board->screenWidth();
+  g_host_api.screen_height = g_board->screenHeight();
+}
+
 bool api_file_remove(const char* path) {
   if (g_board == nullptr || !g_board->isSdMounted() || path == nullptr || path[0] != '/') {
     return false;
@@ -737,6 +766,163 @@ uint16_t api_ui_line_height_px(uint16_t px_height) {
   return g_font_engine->lineHeight(px_height);
 }
 
+void api_ui_get_viewport(PbViewport* out) {
+  if (out == nullptr) return;
+  std::memset(out, 0, sizeof(*out));
+  if (g_board == nullptr) return;
+  const int16_t w = static_cast<int16_t>(g_board->screenWidth());
+  const int16_t h = static_cast<int16_t>(g_board->screenHeight());
+  const bool land = (w > h);
+  const uint8_t dsz = (g_settings != nullptr && g_settings->display_size_preset >= 1 &&
+                       g_settings->display_size_preset <= 3)
+                          ? g_settings->display_size_preset
+                          : 2u;
+  const uint8_t fsz = (g_settings != nullptr && g_settings->font_size_preset >= 1 &&
+                       g_settings->font_size_preset <= 3)
+                          ? g_settings->font_size_preset
+                          : 2u;
+  int16_t margin = (w >= 640 && h >= 640) ? 24 : 16;
+  if (dsz == 1u) margin = (margin > 12) ? static_cast<int16_t>(margin - 4) : margin;
+  else if (dsz == 3u) margin = static_cast<int16_t>(margin + 4);
+  const int16_t gap = (dsz == 1u) ? 6 : ((dsz == 3u) ? 14 : 10);
+  const int16_t header_h = (dsz == 3u) ? 54 : 48;
+  const int16_t footer_h = land ? ((dsz == 3u) ? 44 : 40) : 68;
+  const int16_t content_y = static_cast<int16_t>(header_h + 10);
+  int16_t content_h = static_cast<int16_t>(h - content_y - footer_h - 10);
+  if (content_h < 0) content_h = 0;
+  // Base row height scales with Display Size, and grows if Font Size needs more height.
+  int16_t row_h = (dsz == 1u) ? 38 : ((dsz == 3u) ? 56 : 46);
+  const int16_t min_for_font = (fsz == 3u) ? 48 : ((fsz == 2u) ? 38 : 30);
+  if (row_h < min_for_font) row_h = min_for_font;
+  out->width        = w;
+  out->height       = h;
+  out->content_x    = margin;
+  out->content_y    = content_y;
+  out->content_w    = static_cast<int16_t>(w - margin * 2);
+  out->content_h    = content_h;
+  out->header_h     = header_h;
+  out->footer_h     = footer_h;
+  out->margin       = margin;
+  out->gap          = gap;
+  out->row_h        = row_h;
+  out->rotation     = g_board->rotation();
+  out->is_landscape = land;
+  out->display_size = dsz;
+  out->font_size    = fsz;
+}
+
+PbRect api_ui_layout_span(int16_t y, int16_t h, uint8_t cols, uint8_t col_idx, uint8_t col_span) {
+  PbViewport vp{};
+  api_ui_get_viewport(&vp);
+  if (cols == 0) cols = 1;
+  if (col_span == 0) col_span = 1;
+  if (col_idx >= cols) col_idx = static_cast<uint8_t>(cols - 1);
+  if (static_cast<uint16_t>(col_idx) + col_span > cols) {
+    col_span = static_cast<uint8_t>(cols - col_idx);
+  }
+  const int16_t total_gap = static_cast<int16_t>((cols - 1) * vp.gap);
+  const int16_t unit_w = static_cast<int16_t>((vp.content_w - total_gap) / cols);
+  PbRect r{};
+  r.x = static_cast<int16_t>(vp.content_x + col_idx * (unit_w + vp.gap));
+  r.y = y;
+  r.w = static_cast<int16_t>(unit_w * col_span + (col_span - 1) * vp.gap);
+  r.h = h;
+  return r;
+}
+
+PbRect api_ui_layout_grid_cell(int16_t area_y, int16_t area_h, uint8_t cols, uint8_t rows, uint8_t idx) {
+  PbViewport vp{};
+  api_ui_get_viewport(&vp);
+  if (cols == 0) cols = 1;
+  if (rows == 0) rows = 1;
+  const uint8_t col = static_cast<uint8_t>(idx % cols);
+  const uint8_t row = static_cast<uint8_t>(idx / cols);
+  const int16_t total_gx = static_cast<int16_t>((cols - 1) * vp.gap);
+  const int16_t total_gy = static_cast<int16_t>((rows - 1) * vp.gap);
+  const int16_t cw = static_cast<int16_t>((vp.content_w - total_gx) / cols);
+  const int16_t ch = static_cast<int16_t>((area_h - total_gy) / rows);
+  PbRect r{};
+  r.x = static_cast<int16_t>(vp.content_x + col * (cw + vp.gap));
+  r.y = static_cast<int16_t>(area_y + row * (ch + vp.gap));
+  r.w = cw;
+  r.h = ch;
+  return r;
+}
+
+size_t api_ui_rows_per_page(int16_t start_y, int16_t row_h, int16_t reserve_bottom) {
+  PbViewport vp{};
+  api_ui_get_viewport(&vp);
+  if (row_h <= 0) row_h = vp.row_h;
+  const int16_t bot = static_cast<int16_t>(vp.content_y + vp.content_h - reserve_bottom);
+  const int16_t avail = static_cast<int16_t>(bot - start_y + vp.gap);
+  const int16_t step = static_cast<int16_t>(row_h + vp.gap);
+  if (avail <= step || step <= 0) return 1u;
+  return static_cast<size_t>(avail / step);
+}
+
+void api_ui_draw_scrollbar(int16_t top_y, int16_t bot_y, size_t total, size_t start, size_t visible) {
+  if (g_board == nullptr || total <= visible || visible == 0 || bot_y <= top_y + 12) return;
+  Adafruit_GFX& gfx = g_board->gfx();
+  const int16_t track_x = static_cast<int16_t>(g_board->screenWidth()) - 8;
+  const int16_t track_h = static_cast<int16_t>(bot_y - top_y);
+  gfx.drawRect(track_x, top_y, 4, track_h, kColorBlack);
+  int16_t thumb_h = static_cast<int16_t>((static_cast<int32_t>(track_h) * static_cast<int32_t>(visible)) /
+                                         static_cast<int32_t>(total));
+  if (thumb_h < 18) thumb_h = 18;
+  if (thumb_h > track_h) thumb_h = track_h;
+  const size_t max_start = total - visible;
+  const int16_t thumb_y = static_cast<int16_t>(
+      top_y + (static_cast<int32_t>(track_h - thumb_h) * static_cast<int32_t>(start)) /
+                  static_cast<int32_t>(max_start > 0 ? max_start : 1));
+  gfx.fillRect(track_x, thumb_y, 4, thumb_h, kColorBlack);
+}
+
+void api_ui_show_loading(const char* title, const char* subtitle) {
+  if (g_board == nullptr) return;
+  Adafruit_GFX& gfx = g_board->gfx();
+  const int16_t w = static_cast<int16_t>(g_board->screenWidth());
+  const int16_t h = static_cast<int16_t>(g_board->screenHeight());
+  const int16_t boxW = (w >= 400) ? 320 : static_cast<int16_t>(w - 64);
+  const bool hasSub = (subtitle != nullptr && subtitle[0] != '\0');
+  const int16_t boxH = hasSub ? 98 : 74;
+  const int16_t bx = static_cast<int16_t>((w - boxW) / 2);
+  const int16_t by = static_cast<int16_t>((h - boxH) / 2);
+
+  gfx.fillRect(bx + 4, by + 4, boxW, boxH, kColorBlack);
+  gfx.fillRect(bx, by, boxW, boxH, kColorWhite);
+  gfx.drawRect(bx, by, boxW, boxH, kColorBlack);
+  gfx.drawRect(bx + 2, by + 2, boxW - 4, boxH - 4, kColorBlack);
+  gfx.setTextColor(kColorBlack);
+  gfx.setTextWrap(false);
+
+  auto drawCenteredClip = [&](const char* txt, uint8_t sz, int16_t ty) {
+    if (txt == nullptr || txt[0] == '\0') return;
+    char buf[48];
+    std::strncpy(buf, txt, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    gfx.setTextSize(sz);
+    int16_t x1 = 0, y1 = 0;
+    uint16_t tw = 0, th = 0;
+    const int16_t maxW = static_cast<int16_t>(boxW - 24);
+    gfx.getTextBounds(buf, 0, 0, &x1, &y1, &tw, &th);
+    while (static_cast<int16_t>(tw) > maxW && std::strlen(buf) > 4) {
+      const size_t n = std::strlen(buf);
+      buf[n - 1] = '\0';
+      buf[n - 2] = '.';
+      buf[n - 3] = '.';
+      gfx.getTextBounds(buf, 0, 0, &x1, &y1, &tw, &th);
+    }
+    gfx.setCursor(bx + (boxW - static_cast<int16_t>(tw)) / 2, ty);
+    gfx.print(buf);
+  };
+
+  drawCenteredClip(title ? title : "Loading...", 3, static_cast<int16_t>(by + (hasSub ? 20 : 25)));
+  if (hasSub) {
+    drawCenteredClip(subtitle, 2, static_cast<int16_t>(by + 58));
+  }
+  g_board->refresh(false);
+}
+
 bool api_ui_set_font(const char* ttf_path) {
   if (g_board == nullptr || g_font_engine == nullptr) return false;
   if (ttf_path == nullptr || ttf_path[0] == '\0') {
@@ -784,18 +970,29 @@ void api_ui_draw_footer(const char* line1, const char* line2) {
   Adafruit_GFX& gfx = g_board->gfx();
   const int16_t w = static_cast<int16_t>(g_board->screenWidth());
   const int16_t h = static_cast<int16_t>(g_board->screenHeight());
-  const int16_t y = (line2 != nullptr && line2[0] != '\0') ? (h - 68) : (h - 42);
+  const bool land = (w > h);
+  const bool has2 = (line2 != nullptr && line2[0] != '\0');
+  const int16_t fh = (has2 && !land) ? 68 : 40;
+  const int16_t y = h - fh;
+  gfx.fillRect(0, y - 2, w, fh + 2, kColorWhite);
   gfx.drawFastHLine(16, y, w - 32, kColorBlack);
   gfx.setTextWrap(false);
   gfx.setTextSize(2);
   gfx.setTextColor(kColorBlack);
-  if (line1 != nullptr) {
+  if (land && has2) {
+    char combined[120];
+    std::snprintf(combined, sizeof(combined), "%s  |  %s", line1 ? line1 : "", line2);
     gfx.setCursor(16, y + 12);
-    gfx.print(line1);
-  }
-  if (line2 != nullptr && line2[0] != '\0') {
-    gfx.setCursor(16, y + 38);
-    gfx.print(line2);
+    gfx.print(combined);
+  } else {
+    if (line1 != nullptr) {
+      gfx.setCursor(16, y + 12);
+      gfx.print(line1);
+    }
+    if (has2) {
+      gfx.setCursor(16, y + 38);
+      gfx.print(line2);
+    }
   }
 }
 
@@ -811,10 +1008,16 @@ void api_ui_draw_row(int16_t y, int16_t row_h, const char* left, const char* rig
     gfx.fillRect(16, y, 8, row_h, kColorBlack);
   }
 
-  const uint8_t sz = 2;
-  const int16_t charW = 12;
-  const int16_t lineH = 16;
-  const int16_t lineGap = 4;
+  uint8_t sz = (g_settings != nullptr && g_settings->font_size_preset >= 1 &&
+                g_settings->font_size_preset <= 3)
+                   ? g_settings->font_size_preset
+                   : 2u;
+  while (sz > 1u && static_cast<int16_t>(sz * 8 + 10) > row_h) {
+    --sz;
+  }
+  const int16_t charW = static_cast<int16_t>(sz * 6);
+  const int16_t lineH = static_cast<int16_t>(sz * 8);
+  const int16_t lineGap = (sz == 1u) ? 2 : 4;
 
   gfx.setTextWrap(false);
   gfx.setTextSize(sz);
@@ -1257,6 +1460,7 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
   g_settings    = &settings;
   g_font_engine = &fontEngine;
 
+
   g_ui_api = PbUiApi{};
   g_ui_api.draw_text_px      = api_ui_draw_text_px;
   g_ui_api.measure_text_px   = api_ui_measure_text_px;
@@ -1268,6 +1472,12 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
   g_ui_api.draw_row          = api_ui_draw_row;
   g_ui_api.draw_progress_bar = api_ui_draw_progress_bar;
   g_ui_api.set_font          = api_ui_set_font;
+  g_ui_api.get_viewport      = api_ui_get_viewport;
+  g_ui_api.layout_span       = api_ui_layout_span;
+  g_ui_api.layout_grid_cell  = api_ui_layout_grid_cell;
+  g_ui_api.rows_per_page     = api_ui_rows_per_page;
+  g_ui_api.draw_scrollbar    = api_ui_draw_scrollbar;
+  g_ui_api.show_loading      = api_ui_show_loading;
 
   g_zip_api = PbZipApi{};
   g_zip_api.open           = api_zip_open;
@@ -1340,6 +1550,8 @@ void AppRuntime::init(BoardHal& board, const SystemSettings& settings, TtfFontEn
   g_host_api.imu_read        = api_imu_read;
   g_host_api.buzzer_tone     = api_buzzer_tone;
   g_host_api.buzzer_stop     = api_buzzer_stop;
+  g_host_api.get_rotation    = api_get_rotation;
+  g_host_api.set_rotation    = api_set_rotation;
 
   const int rc = esp_elf_register_symbol(kPocketBuddySymbols);
   Serial.printf("[runtime] Registered HostApi v%u symbol table (rc=%d)\n",
@@ -1396,7 +1608,10 @@ AppRunResult AppRuntime::runApp(const AppEntry& app, PbWakeReason wakeReason) {
   }
 
   // Prepare per-launch HostApi fields & RTC crash-loop guard.
-  g_host_api.app_id      = app.id;
+  g_app_locked_rotation    = false;
+  g_host_api.screen_width  = g_board->screenWidth();
+  g_host_api.screen_height = g_board->screenHeight();
+  g_host_api.app_id        = app.id;
   g_host_api.wake_reason = wakeReason;
   g_sleep_cb             = nullptr;
   g_sleep_ctx            = nullptr;
@@ -1415,7 +1630,15 @@ AppRunResult AppRuntime::runApp(const AppEntry& app, PbWakeReason wakeReason) {
 
   esp_elf_deinit(&elf);
   g_board->buzzerStop();
-  g_board->setImuEnabled(false);
+  if (g_settings != nullptr && g_settings->rotation_mode == RotationMode::Auto) {
+    g_board->setImuEnabled(true);
+  } else {
+    g_board->setImuEnabled(false);
+    if (g_settings != nullptr) {
+      g_board->setRotation(static_cast<uint8_t>(g_settings->rotation_mode));
+    }
+  }
+  g_app_locked_rotation = false;
   api_net_disconnect_wifi();
   g_sleep_cb        = nullptr;
   g_sleep_ctx       = nullptr;

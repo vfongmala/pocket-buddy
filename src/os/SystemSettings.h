@@ -21,6 +21,14 @@ enum class LauncherViewMode : uint8_t {
   Thumbnail = 2,
 };
 
+enum class RotationMode : uint8_t {
+  Portrait     = 0,  // 0 deg (default)
+  Landscape    = 1,  // 90 deg CW
+  Portrait180  = 2,  // 180 deg
+  Landscape270 = 3,  // 270 deg CW
+  Auto         = 4,  // IMU-driven
+};
+
 constexpr size_t kMaxProfiles  = 4;
 constexpr size_t kMaxSavedWifi = 5;
 
@@ -52,9 +60,11 @@ struct SystemSettings {
   // Per-profile preferences (stored in pb_u<active_profile_id>)
   uint16_t            sleep_timeout_sec        = 300;  // 0 = Never; presets: 60, 180, 300, 600, 0
   uint8_t             font_size_preset         = 2;    // 1 = Small, 2 = Medium, 3 = Large
+  uint8_t             display_size_preset      = 2;    // 1 = Small, 2 = Default, 3 = Large
   SleepWallpaperStyle sleep_wallpaper          = SleepWallpaperStyle::Minimal;
   char                sleep_wallpaper_file[64] = {};
   LauncherViewMode    launcher_mode            = LauncherViewMode::List;
+  RotationMode        rotation_mode            = RotationMode::Portrait;
 
   // Shared device-level settings (stored in pb_sys)
   char                wifi_ssid[33]            = {};
@@ -74,8 +84,10 @@ class SettingsStore {
   static void save(const SystemSettings& s);
 
   static const char* fontSizeLabel(uint8_t preset);
+  static const char* displaySizeLabel(uint8_t preset);
   static const char* wallpaperLabel(SleepWallpaperStyle style);
   static const char* launcherModeLabel(LauncherViewMode mode);
+  static const char* rotationModeLabel(RotationMode mode);
   static uint16_t    nextTimeoutPreset(uint16_t current);
   static uint8_t     nextFontSizePreset(uint8_t current);
   static SleepWallpaperStyle nextWallpaperStyle(SleepWallpaperStyle current);

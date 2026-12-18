@@ -759,6 +759,10 @@ void drawConnectScreen(BoardHal& board,
   const int16_t w = static_cast<int16_t>(board.screenWidth());
   const int16_t h = static_cast<int16_t>(board.screenHeight());
 
+  const bool land = (w > h);
+  const int16_t fh = land ? 40 : 72;
+  const int16_t footerY = h - fh;
+
   board.clearBuffer();
 
   // Header
@@ -770,14 +774,14 @@ void drawConnectScreen(BoardHal& board,
   gfx.print("Connect Mode (Wi-Fi)");
 
   gfx.setTextColor(kColorBlack);
-  int16_t y = 68;
+  int16_t y = land ? 78 : 68;
   char buf[96];
 
   auto line = [&](const char* txt, uint8_t sz = 2) {
     gfx.setTextSize(sz);
     gfx.setCursor(20, y);
     gfx.print(txt);
-    y += (sz * 8) + 10;
+    y += (sz * 8) + (land ? 16 : 10);
   };
 
   line(isApMode ? "Mode: Hotspot (SoftAP)" : "Mode: Home Wi-Fi (STA)");
@@ -799,7 +803,7 @@ void drawConnectScreen(BoardHal& board,
                 OtaUpdater::runningSlotLabel());
   line(buf);
 
-  // QR Code block
+  // QR Code block (right column in landscape, centered below in portrait)
   if (ipStr != nullptr && std::strcmp(ipStr, "connecting...") != 0) {
     char qrPayload[128] = {};
     const char* qrLabel = "";
@@ -812,25 +816,25 @@ void drawConnectScreen(BoardHal& board,
       qrLabel = isApMode ? "2. Scan to Open Web UI" : "Scan to Open Web UI";
     }
 
-    y += 6;
-    const int16_t qrBox = 240;
-    const int16_t qrX   = (w - qrBox) / 2;
-    gfx.drawRect(qrX - 4, y - 4, qrBox + 8, qrBox + 8, kColorBlack);
-    QrRenderer::draw(gfx, qrX, y, qrBox, qrPayload, kColorBlack, kColorWhite);
-    y += qrBox + 12;
+    const int16_t qrBox = land ? 228 : 240;
+    const int16_t qrX   = land ? static_cast<int16_t>(w - qrBox - 44) : static_cast<int16_t>((w - qrBox) / 2);
+    const int16_t qrY   = land ? static_cast<int16_t>(52 + ((footerY - 52) - (qrBox + 36)) / 2)
+                               : static_cast<int16_t>(y + 6);
+    gfx.drawRect(qrX - 4, qrY - 4, qrBox + 8, qrBox + 8, kColorBlack);
+    QrRenderer::draw(gfx, qrX, qrY, qrBox, qrPayload, kColorBlack, kColorWhite);
 
     int16_t x1 = 0, y1 = 0;
     uint16_t tw = 0, th = 0;
     gfx.setTextSize(2);
     gfx.getTextBounds(qrLabel, 0, 0, &x1, &y1, &tw, &th);
-    gfx.setCursor((w - static_cast<int16_t>(tw)) / 2, y);
+    gfx.setCursor(qrX + (qrBox - static_cast<int16_t>(tw)) / 2, qrY + qrBox + 12);
     gfx.print(qrLabel);
-    y += 28;
   }
 
   if (statusLine != nullptr && statusLine[0] != '\0') {
-    const int16_t bannerY = h - 122;
-    gfx.fillRect(16, bannerY, w - 32, 40, kColorBlack);
+    const int16_t bannerW = land ? static_cast<int16_t>(w - 228 - 84) : static_cast<int16_t>(w - 32);
+    const int16_t bannerY = footerY - 50;
+    gfx.fillRect(16, bannerY, bannerW, 40, kColorBlack);
     gfx.setTextColor(kColorWhite);
     gfx.setTextSize(2);
     gfx.setCursor(26, bannerY + 12);
@@ -839,12 +843,21 @@ void drawConnectScreen(BoardHal& board,
   }
 
   // Footer
-  gfx.drawFastHLine(16, h - 72, w - 32, kColorBlack);
+  gfx.fillRect(0, footerY - 2, w, fh + 2, kColorWhite);
+  gfx.drawFastHLine(16, footerY, w - 32, kColorBlack);
   gfx.setTextSize(2);
-  gfx.setCursor(16, h - 58);
-  gfx.print(isApMode ? "UP/DN: toggle Wi-Fi / URL QR" : "http://pocket-buddy.local");
-  gfx.setCursor(16, h - 32);
-  gfx.print("OK / Hold UP: exit & stop Wi-Fi");
+  if (land) {
+    char fline[112];
+    std::snprintf(fline, sizeof(fline), "%s  |  OK / Swipe R: exit",
+                  isApMode ? "UP/DN: toggle QR" : "http://pocket-buddy.local");
+    gfx.setCursor(16, footerY + 12);
+    gfx.print(fline);
+  } else {
+    gfx.setCursor(16, footerY + 12);
+    gfx.print(isApMode ? "UP/DN: toggle Wi-Fi / URL QR" : "http://pocket-buddy.local");
+    gfx.setCursor(16, footerY + 38);
+    gfx.print("OK / Hold UP: exit & stop Wi-Fi");
+  }
 }
 
 }  // namespace
@@ -1823,6 +1836,12 @@ void ConnectMode::run(BoardHal& board, SystemSettings& settings, AppRegistry& re
       board.refresh(true);
       delay(600);
       ESP.restart();
+    }
+
+    if (board.updateAutoRotation()) {
+      drawConnectScreen(board, isApMode, showUrlQr, ssid, isApMode ? kApPassword : nullptr,
+                        ipStr.c_str(), lastStatus);
+      board.refresh(true);
     }
 
     if (needsUiUpdate) {
